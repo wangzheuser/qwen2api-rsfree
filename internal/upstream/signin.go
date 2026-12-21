@@ -73,6 +73,13 @@ func (c *Client) SignInSession(ctx context.Context, email, password string) (acc
 	if err != nil && (KindOf(err) == KindAuth || KindOf(err) == KindRisk) {
 		return "", "", err
 	}
+	// 配了独立 auth 域时**不再回落** chat 域（2026-12-21 实测：出口 TLS 握手
+	// 失败 → 回落 relay（chat 域 = 浏览器中继）→ 200 但 Set-Cookie 在浏览器里
+	// → 报"登录成功但响应里没有 token cookie"的假错误，真实网络错误被掩盖）。
+	// 新流程下 chat 域 signin 换不出 access，回落只会多等一次超时。
+	if strings.TrimRight(c.cfg.AuthBaseURL, "/") != "" {
+		return "", "", err
+	}
 	// 回落：旧流程（chat 域 signin + 用 token cookie 换票）。
 	return c.signInAt(ctx, c.base, body)
 }
@@ -122,7 +129,7 @@ func (c *Client) signInAt(ctx context.Context, host string, body []byte) (access
 		// 形态问题不是"凭据失效"：归 KindUnknown 才不会被 bootstrap/adopt
 		// 当成确定性认证失败永久停用（可退避重试）。
 		return "", "", NewErr(KindUnknown, "signin", resp.StatusCode, "",
-			"登录成功但响应里没有 token cookie（上游形态可能又变了）", true)
+			"登录成功但响应里没有 token cookie（上游形态可能又变了；响应摘要: "+truncate(string(raw), 160)+"）", true)
 	}
 
 	// 🔴 第二段不能省：signin 签发的 cookie token **只能读、不能写** ——
