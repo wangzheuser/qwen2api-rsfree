@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,15 @@ func (c *Client) buildHeaders(cred, referer string) http.Header {
 	return c.buildHeadersFor(cred, referer, false)
 }
 
+// origin 用于请求头 Origin/Referer 的站点地址：默认 = base_url；
+// 配了 upstream.origin 时用它（base_url 指向本地浏览器中继时，Origin 仍须是 chat.qwen.ai）。
+func (c *Client) origin() string {
+	if o := strings.TrimRight(strings.TrimSpace(c.cfg.Origin), "/"); o != "" {
+		return o
+	}
+	return c.base
+}
+
 // buildHeadersFor 构造请求头。crossSite=true 时用于 auth 域：
 //
 // 🔴 实测（2026-10-28）：`auth.qwen.ai/api/v2/auths/refresh` 额外要求
@@ -35,9 +45,9 @@ func (c *Client) buildHeadersFor(cred, referer string, crossSite bool) http.Head
 	h.Set("Content-Type", "application/json")
 	h.Set("Accept-Language", "zh-CN,zh;q=0.9")
 	h.Set("User-Agent", c.cfg.UserAgent)
-	h.Set("Origin", c.cfg.BaseURL)
+	h.Set("Origin", c.origin())
 	if referer == "" {
-		referer = c.cfg.BaseURL + "/"
+		referer = c.origin() + "/"
 	}
 	h.Set("Referer", referer)
 	h.Set("source", "web")
@@ -54,7 +64,7 @@ func (c *Client) buildHeadersFor(cred, referer string, crossSite bool) http.Head
 	h.Set("Sec-Fetch-Mode", "cors")
 	if crossSite {
 		h.Set("Sec-Fetch-Site", "same-site")
-		h.Set("x-request-origin", c.cfg.BaseURL)
+		h.Set("x-request-origin", c.origin())
 	} else {
 		h.Set("Sec-Fetch-Site", "same-origin")
 	}
@@ -97,15 +107,15 @@ func (c *Client) bxUA() string {
 		return c.cfg.BxUA
 	}
 	return fmt.Sprintf("defaultFY2_load_failed with timeout@@%s@@%d",
-		c.cfg.BaseURL, time.Now().UnixMilli())
+		c.origin(), time.Now().UnixMilli())
 }
 
 // StreamReferer 流式/提交请求的 referer 指向具体会话页（实测如此）。
 func (c *Client) chatReferer(chatID string) string {
 	if chatID == "" {
-		return c.cfg.BaseURL + "/"
+		return c.origin() + "/"
 	}
-	return c.cfg.BaseURL + "/c/" + chatID
+	return c.origin() + "/c/" + chatID
 }
 
 // actualStatus 读取上游 x-actual-status-code 响应头 —— 该站查询与流式端点

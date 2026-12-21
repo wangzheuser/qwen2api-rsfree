@@ -58,10 +58,15 @@ func newProxyRouter(base *http.Transport, cfg config.Proxy) http.RoundTripper {
 }
 
 func (r *proxyRouter) RoundTrip(req *http.Request) (*http.Response, error) {
-	// 内网/回环目标直连：典型是本地兜底通道（browser bridge 监听在 docker
-	// 网桥网关 IP 上）。socks5 出口是给上游用的，它到不了私有网段，
-	// 硬走代理只会得到 "CONNECT 被拒（网络不可达）"。
+	// 内网/回环目标直连：典型是本地兜底通道（browser bridge / 浏览器中继
+	// 监听在 docker 网桥网关 IP 上）。socks5 出口是给上游用的，它到不了
+	// 私有网段，硬走代理只会得到 "CONNECT 被拒（网络不可达）"。
+	// direct_private_hosts=true 时内网目标永远直连（本地中继场景）；
+	// 默认 false 保持原行为（direct_when_missing=false 时内网目标也拒绝）。
 	if isDirectHost(req.URL.Hostname()) {
+		if r.cfg.DirectPrivateHosts {
+			return r.base.RoundTrip(req)
+		}
 		if r.cfg.Enabled && r.cfg.DirectWhenMissing != nil && !*r.cfg.DirectWhenMissing {
 			// 运维显式禁止直连（"绝不允许真实 IP 出现"）时，内网目标也不放行，
 			// 否则这条旁路会让该承诺失效。
@@ -121,7 +126,9 @@ func (r *proxyRouter) transportFor(account string) (*http.Transport, error) {
 
 // buildFor 给单个账号建 transport。
 func (r *proxyRouter) buildFor(account string) (*http.Transport, error) {
-	raw := expandProxyURL(r.cfg.URLTemplate, account, r.cfg.Password)
+	// account_name_sep：账号名必须唯一，而出口标识可能只有几十个。
+	// 约定 name = "<出口标识><sep><唯一后缀>"，{account} 只取分隔符之前那段。
+	raw := expandProxyURL(r.cfg.URLTemplate, proxyAccountName(account, r.cfg.AccountNameSep), r.cfg.Password)
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("代理 URL 解析失败（检查 url_template）: %w", err)
@@ -150,6 +157,21 @@ func (r *proxyRouter) buildFor(account string) (*http.Transport, error) {
 		return socks5Dial(ctx, proxyAddr, user, pass, addr)
 	}
 	return tr, nil
+}
+
+// proxyAccountName 按 account_name_sep 截取 {account} 的取值。
+//
+// 账号名必须唯一（池按名查找/状态落盘），而固定出口的标识（resin lease uuid）
+// 只有几十个 —— 用 "<出口标识><sep><唯一后缀>" 当账号名，代理用户名取前半段。
+// sep 为空或账号名里没有分隔符时原样返回（保持原行为）。
+func proxyAccountName(account, sep string) string {
+	if sep == "" {
+		return account
+	}
+	if i := strings.Index(account, sep); i > 0 {
+		return account[:i]
+	}
+	return account
 }
 
 // expandProxyURL 替换 {account} / {password}。

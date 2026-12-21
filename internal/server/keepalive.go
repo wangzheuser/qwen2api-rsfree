@@ -185,7 +185,7 @@ func (s *Server) rotateHotPool(peak int, last *time.Time) {
 func (s *Server) adoptOnce(ctx context.Context, peak int) bool {
 	ka := s.conf().Pool.Keepalive.Effective()
 	target := s.warmTarget(peak)
-	if s.pool.RefreshCapable() >= target {
+	if !s.conf().Bootstrap.AdoptAll && s.pool.RefreshCapable() >= target {
 		// 池子够用：把攒下的配额清零，别等哪天缺号了先补一串。
 		s.adoptCarry = 0
 		return false
@@ -194,7 +194,31 @@ func (s *Server) adoptOnce(ctx context.Context, peak int) bool {
 	if budget <= 0 {
 		return false
 	}
-	names := s.pool.AdoptCandidates(target, budget)
+	// AdoptAll 时扫描全池（target 只是"热池需求"，不是候选上限）：
+	// 否则只在前 target 个里挑，退避中的号会占住位置，整条队列卡到退避结束。
+	scan := target
+	if s.conf().Bootstrap.AdoptAll {
+		scan = s.pool.Len()
+	}
+	// 多取一些候选再过滤退避中的：refreshDue 不通过的号不占本轮名额。
+	limit := budget * 8
+	if limit < 8 {
+		limit = 8
+	}
+	names := s.pool.AdoptCandidates(scan, limit)
+	if len(names) > 0 {
+		now := time.Now()
+		kept := names[:0]
+		for _, n := range names {
+			if s.refreshDue(n, now) {
+				kept = append(kept, n)
+				if len(kept) >= budget {
+					break
+				}
+			}
+		}
+		names = kept
+	}
 	if len(names) == 0 {
 		return false
 	}

@@ -323,7 +323,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET "+videoTaskPath+"/{id}", s.wrap(videoTaskPath+"/{id}", s.handleVideoGet))
 	mux.HandleFunc("DELETE "+videoTaskPath+"/{id}", s.wrap(videoTaskPath+"/{id}", s.handleVideoDelete))
 	mux.HandleFunc("GET "+videoTaskPath+"/{id}/content", s.wrap(videoTaskPath+"/{id}/content", s.handleVideoContent))
-	// 旧出口全部 410：两套形状并存必然出现「两边字段对不上」。
+	// OpenAI 兼容的 Videos API（magpie 等按 kind=video 识别后走这里）：
+	// 薄适配层，内部仍走方舟任务（见 openai_videos.go）。
+	mux.HandleFunc("POST /v1/videos", s.wrap("/v1/videos", s.handleOpenAIVideoCreate))
+	mux.HandleFunc("GET /v1/videos/{id}", s.wrap("/v1/videos/{id}", s.handleOpenAIVideoGet))
+	mux.HandleFunc("GET /v1/videos/{id}/content", s.wrap("/v1/videos/{id}/content", s.handleOpenAIVideoContent))
+	mux.HandleFunc("DELETE /v1/videos/{id}", s.wrap("/v1/videos/{id}", s.handleOpenAIVideoDelete))
+	// 其余旧出口仍 410（/v1/videos/generations 等）：两套形状并存必然出现「两边字段对不上」。
 	mux.HandleFunc("/v1/videos", s.wrap("/v1/videos", s.handleVideoLegacy))
 	mux.HandleFunc("/v1/videos/", s.wrap("/v1/videos/", s.handleVideoLegacy))
 	mux.HandleFunc("POST /v1/files", s.wrap("/v1/files", s.handleFiles))

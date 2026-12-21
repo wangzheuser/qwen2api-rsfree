@@ -49,8 +49,12 @@ type Upstream struct {
 	// 🔴 它是**第三个域名**：余额/消费明细既不在 chat.qwen.ai 也不在 auth.qwen.ai，
 	// 而在 sg-entitlement.qwen.com。2026-10-29 实测：用量与账单页的余额走这里。
 	EntitlementBaseURL string `json:"entitlement_base_url"`
-	Version            string `json:"version"`    // version 请求头；0.3.26 为当前前端版本
-	UserAgent          string `json:"user_agent"` // Chrome UA，需与 sec-ch-ua 版本自洽
+	// Origin 用于请求头 Origin/Referer/x-request-origin/bx-ua 的站点地址。
+	// 默认 = base_url；当 base_url 指向本地浏览器中继（如 http://172.17.0.1:8790）时，
+	// 必须配成 https://chat.qwen.ai —— 上游校验 Origin/Referer，用中继地址会被拒。
+	Origin    string `json:"origin,omitempty"`
+	Version   string `json:"version"`    // version 请求头；0.3.26 为当前前端版本
+	UserAgent string `json:"user_agent"` // Chrome UA，需与 sec-ch-ua 版本自洽
 	// BxUA / BxUmidtoken 是阿里的设备指纹头。实测前端自己也会带
 	// "defaultFY2_load_failed with timeout"，说明**不是硬门槛**；留空即不发。
 	BxUA        string `json:"bx_ua"`
@@ -95,6 +99,14 @@ type Proxy struct {
 	// DirectWhenMissing 没有账号名（公共端点/探测）时是否直连，默认 true。
 	// 设 false 时这类请求会被拒绝 —— 用于"绝不允许真实 IP 出现在上游"的场景。
 	DirectWhenMissing *bool `json:"direct_when_missing"`
+	// AccountNameSep 非空时：代理模板里的 {account} 取账号名中该分隔符之前的部分。
+	// 用于"账号名必须唯一、但出口标识只有 64 个"的映射：name = "<uuid>--acct-0001"
+	// ⇒ {account} = "<uuid>"。默认空 = 整段账号名（原行为）。
+	AccountNameSep string `json:"account_name_sep,omitempty"`
+	// DirectPrivateHosts 内网/回环目标是否永远直连（默认 false = 原行为：
+	// direct_when_missing=false 时内网目标也拒绝）。
+	// 本地浏览器中继（如 http://172.17.0.1:8790）需要打开它。
+	DirectPrivateHosts bool `json:"direct_private_hosts,omitempty"`
 }
 
 // Video 文生视频默认参数（写进 extra.meta.biz_data）。
@@ -469,7 +481,34 @@ type Config struct {
 	Pool      Pool      `json:"pool"`
 	Panel     Panel     `json:"panel"`
 	ToolCalls ToolCalls `json:"tool_calls"`
+	Bootstrap Bootstrap `json:"bootstrap"`
 	Accounts  []Account `json:"accounts"`
+}
+
+// Bootstrap 启动时的账号批量登录（cmd/server/main.go 的 bootstrapAccounts）。
+//
+// 为什么要可配置：账号池到 3000+ 后，原来的"8 并发 signin 全部无 token 账号、
+// 全局 60 秒超时、超时也 MarkAuth"会把绝大多数账号打成 auth_dead（keepalive
+// 的 adopt 跳过 auth_dead，只能重启或面板 Reset）。默认值保持原行为；
+// 大池迁移时用 max_signin / signin_per_min 限速，并把超时/网络错误排除在
+// MarkAuth 之外。
+type Bootstrap struct {
+	// TimeoutS 启动批量登录的总超时（秒），默认 60（与原行为一致）。
+	TimeoutS int `json:"timeout_s"`
+	// MaxSignIn 启动时最多登录多少个"无 token"账号（0 = 不限制，默认）。
+	// 超出预算的账号不登录也不 MarkAuth，留给 keepalive 的 adopt 慢慢补。
+	MaxSignIn int `json:"max_signin"`
+	// SignInPerMin 启动批量登录的速率上限（每分钟几个，0 = 不限制，默认）。
+	// 每号固定出口时风险较低；单出口部署别调高（signin 有 IP 级频率墙）。
+	SignInPerMin int `json:"signin_per_min"`
+	// MarkAuthOnTimeout 超时/网络错误是否也标记 auth_dead（默认 false）。
+	// 只有确定性认证失败（KindAuth：密码错/账号被拒）才 MarkAuth；
+	// 超时不代表账号坏了，留给 keepalive 重试。
+	MarkAuthOnTimeout bool `json:"mark_auth_on_timeout"`
+	// AdoptAll 无视"池子够用就停"的门槛，把全部没有 refresh_token 的账号
+	// 按 adopt_per_min 限速补完（默认 false = 原行为：RefreshCapable ≥ warmTarget 就停）。
+	// 大池迁移用：否则低流量下只会补热池那十几个号，其余号一直没票。
+	AdoptAll bool `json:"adopt_all"`
 }
 
 // ToolCalls 客户端工具调用（OpenAI function calling）模拟。
@@ -821,6 +860,9 @@ func (c *Config) normalize() error {
 	}
 	if c.Pool.MaxInflightPerAccount <= 0 {
 		c.Pool.MaxInflightPerAccount = 2
+	}
+	if c.Bootstrap.TimeoutS <= 0 {
+		c.Bootstrap.TimeoutS = 60
 	}
 	// 账号去重 + 过滤空 token（空 token 会让池里出现"永远失败"的僵尸号）。
 	seen := map[string]bool{}

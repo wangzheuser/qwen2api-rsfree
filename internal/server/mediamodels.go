@@ -35,6 +35,7 @@ func (s *Server) mediaModels() []ModelInfo {
 			OwnedBy:  "qwen",
 			Title:    "Qwen-Image 3.0",
 			Media:    "image",
+			Kind:     "image",
 			Endpoint: "/v1/images/generations",
 			Verified: true,
 			Params: map[string]any{
@@ -54,6 +55,7 @@ func (s *Server) mediaModels() []ModelInfo {
 			OwnedBy:  "qwen",
 			Title:    videoTitle(id),
 			Media:    "video",
+			Kind:     "video",
 			Endpoint: videoTaskPath,
 			Verified: true,
 			Params:   params,
@@ -86,6 +88,7 @@ func (s *Server) mediaModels() []ModelInfo {
 					OwnedBy:  "qwen",
 					Title:    videoTitle(kernel),
 					Media:    "video",
+					Kind:     "video",
 					Endpoint: videoTaskPath,
 					Verified: true,
 					Params:   s.videoModelParams(kernel),

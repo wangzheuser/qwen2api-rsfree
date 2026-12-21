@@ -89,7 +89,7 @@ func (c *Client) GetSTSToken(ctx context.Context, cred, filename, mime string, s
 	if err != nil {
 		return nil, err
 	}
-	req.Header = c.buildHeaders(cred, c.base+"/")
+	req.Header = c.buildHeaders(cred, c.origin()+"/")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, transportErr("getstsToken", err)

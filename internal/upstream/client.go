@@ -95,7 +95,7 @@ func (c *Client) NewChatTyped(ctx context.Context, cred, model, chatType string)
 	if err != nil {
 		return "", err
 	}
-	req.Header = c.buildHeaders(cred, c.base+"/")
+	req.Header = c.buildHeaders(cred, c.origin()+"/")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return "", transportErr("chats/new", err)
@@ -191,7 +191,7 @@ func (c *Client) WarmConn(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req.Header = c.buildHeaders("", c.base+"/")
+	req.Header = c.buildHeaders("", c.origin()+"/")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return transportErr("warm-conn", err)
@@ -330,7 +330,7 @@ func (c *Client) TaskStatus(ctx context.Context, cred, taskID string) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	req.Header = c.buildHeaders(cred, c.base+"/")
+	req.Header = c.buildHeaders(cred, c.origin()+"/")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, transportErr("task/status", err)
@@ -499,7 +499,7 @@ func (c *Client) ListModels(ctx context.Context, cred string) ([]ModelEntry, err
 	if err != nil {
 		return nil, err
 	}
-	req.Header = c.buildHeaders(cred, c.base+"/")
+	req.Header = c.buildHeaders(cred, c.origin()+"/")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, transportErr("models", err)
@@ -550,7 +550,7 @@ func (c *Client) ListAgentModels(ctx context.Context, cred string) ([]ModelEntry
 	if err != nil {
 		return nil, err
 	}
-	req.Header = c.buildHeaders(cred, c.base+"/")
+	req.Header = c.buildHeaders(cred, c.origin()+"/")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, transportErr("models/agent_mode", err)
@@ -615,7 +615,7 @@ func (c *Client) WhoAmI(ctx context.Context, cred string) (*AccountInfo, error) 
 		return nil, err
 	}
 	// auth 域是跨站端点，头与业务域不同（见 buildHeadersFor）。
-	req.Header = c.buildHeadersFor(cred, c.base+"/", base != c.base)
+	req.Header = c.buildHeadersFor(cred, c.origin()+"/", base != c.base)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, transportErr("auths", err)

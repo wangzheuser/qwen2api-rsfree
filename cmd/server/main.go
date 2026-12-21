@@ -77,6 +77,13 @@ func main() {
 	if accs, err := config.LoadAccountsOverride(accPath); err != nil {
 		log.Printf("[qwen2api] ⚠️ %v —— 本次仍用 config.json 的账号，但面板里的删除可能在重启后复活", err)
 	} else if accs != nil {
+		// accounts.json 不经过 config.normalize：空 name 在这里补齐，
+		// 否则整池账号名都是空串，按名查找/状态落盘全乱。
+		for i := range accs {
+			if strings.TrimSpace(accs[i].Name) == "" {
+				accs[i].Name = fmt.Sprintf("acct-%d", i+1)
+			}
+		}
 		cfg.Accounts = accs
 		log.Printf("[qwen2api] 账号清单由面板托管：%s（%d 个）", accPath, len(accs))
 	}
@@ -175,28 +182,67 @@ func bootstrapAccounts(cfg config.Config, p *pool.Pool, up *upstream.Client) {
 	if len(cfg.Accounts) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	bs := cfg.Bootstrap
+	timeout := bs.TimeoutS
+	if timeout <= 0 {
+		timeout = 60
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
 	defer cancel()
+
+	// 启动批量登录的可选限速（signin_per_min > 0 时按固定间隔放行一个）。
+	var signInGate <-chan time.Time
+	if bs.SignInPerMin > 0 {
+		ticker := time.NewTicker(time.Duration(60/bs.SignInPerMin) * time.Second)
+		defer ticker.Stop()
+		signInGate = ticker.C
+	}
 
 	// 并发上限：账号从 10 个涨到 3000 个后，"每个号一个 goroutine"会在启动瞬间
 	// 打出几千个出站连接（每个还要过一条代理），本机 fd 与代理池都扛不住。
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
+	signInBudget := bs.MaxSignIn
 	for _, a := range cfg.Accounts {
+		needSignIn := a.Token == ""
+		if needSignIn && bs.MaxSignIn > 0 {
+			if signInBudget <= 0 {
+				// 超出本次启动的登录预算：不登录也不 MarkAuth，
+				// 留给 keepalive 的 adopt 按限速慢慢补。
+				continue
+			}
+			signInBudget--
+		}
 		wg.Add(1)
-		go func(a config.Account) {
+		go func(a config.Account, needSignIn bool) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if a.Token == "" {
-				cred, err := up.SignIn(upstream.WithAccount(ctx, a.Name), a.Email, a.Password)
-				if err != nil {
-					log.Printf("[qwen2api] 账号 %s 登录失败: %v", a.Name, err)
-					p.MarkAuth(p.Get(a.Name), err.Error())
+			if needSignIn && signInGate != nil {
+				select {
+				case <-signInGate:
+				case <-ctx.Done():
 					return
 				}
-				p.SetToken(a.Name, cred)
-				log.Printf("[qwen2api] 账号 %s 登录成功（cookie 形态）", a.Name)
+			}
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if needSignIn {
+				access, refresh, err := up.SignInSession(upstream.WithAccount(ctx, a.Name), a.Email, a.Password)
+				if err != nil {
+					log.Printf("[qwen2api] 账号 %s 登录失败: %v", a.Name, err)
+					// 只有确定性认证失败（密码错/账号被拒）才停用；超时/网络错误
+					// 不代表账号坏了，留给 keepalive 的 adopt 重试。
+					// 403 除外：那多半是 WAF 挑战页/限流，不是账号问题，永久停用
+					// 会把好号误杀（与 adoptOne 的处置保持一致）。
+					if bs.MarkAuthOnTimeout || (upstream.KindOf(err) == upstream.KindAuth && upstream.StatusOf(err) != 403) {
+						p.MarkAuth(p.Get(a.Name), err.Error())
+					}
+					return
+				}
+				p.SetToken(a.Name, access)
+				if refresh != "" {
+					p.SetRefresh(a.Name, refresh)
+				}
+				log.Printf("[qwen2api] 账号 %s 登录成功", a.Name)
 				return
 			}
 			// 凭据自带形态前缀（cookie:/bearer:）⇒ 形态已知，**不必再探**。
@@ -209,12 +255,14 @@ func bootstrapAccounts(cfg config.Config, p *pool.Pool, up *upstream.Client) {
 			mode, err := up.DetectAuthMode(upstream.WithAccount(ctx, a.Name), a.Token)
 			if err != nil {
 				log.Printf("[qwen2api] 账号 %s 凭据探测失败: %v", a.Name, err)
-				p.MarkAuth(p.Get(a.Name), err.Error())
+				if bs.MarkAuthOnTimeout || (upstream.KindOf(err) == upstream.KindAuth && upstream.StatusOf(err) != 403) {
+					p.MarkAuth(p.Get(a.Name), err.Error())
+				}
 				return
 			}
 			p.SetAuthMode(a.Name, mode)
 			log.Printf("[qwen2api] 账号 %s 凭据形态=%s", a.Name, mode)
-		}(a)
+		}(a, needSignIn)
 	}
 	wg.Wait()
 }

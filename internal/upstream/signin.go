@@ -67,7 +67,10 @@ func (c *Client) SignInSession(ctx context.Context, email, password string) (acc
 	}
 	// 认证类错误（密码错、账号被限）是确定的：别再拿同一份密码去打一次 chat 域，
 	// 那只会把 signin 频率翻倍。
-	if err != nil && KindOf(err) == KindAuth {
+	// WAF/风控挑战（KindRisk）同理：回落到 chat 域只会拿到一份"没有 token cookie"
+	// 的形态错误，再被误判成 KindAuth 永久停用（2026-12-21 实测：auth 域 200 +
+	// aliyun_waf 挑战页 → 回落 chat 域 → 好号被 MarkAuth 误杀）。
+	if err != nil && (KindOf(err) == KindAuth || KindOf(err) == KindRisk) {
 		return "", "", err
 	}
 	// 回落：旧流程（chat 域 signin + 用 token cookie 换票）。
@@ -86,7 +89,7 @@ func (c *Client) signInAt(ctx context.Context, host string, body []byte) (access
 	}
 	// 跨域（auth）时要带 x-request-origin 且 sec-fetch-site=same-site，
 	// 否则上游回 `Bad_Request: Missing origin`。
-	req.Header = c.buildHeadersFor("", c.base+"/", strings.TrimRight(host, "/") != c.base)
+	req.Header = c.buildHeadersFor("", c.origin()+"/", strings.TrimRight(host, "/") != c.base)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -116,7 +119,9 @@ func (c *Client) signInAt(ctx context.Context, host string, body []byte) (access
 		if _, err := decodeEnvelope(resp, raw, "signin"); err != nil {
 			return "", "", err
 		}
-		return "", "", NewErr(KindAuth, "signin", resp.StatusCode, "",
+		// 形态问题不是"凭据失效"：归 KindUnknown 才不会被 bootstrap/adopt
+		// 当成确定性认证失败永久停用（可退避重试）。
+		return "", "", NewErr(KindUnknown, "signin", resp.StatusCode, "",
 			"登录成功但响应里没有 token cookie（上游形态可能又变了）", true)
 	}
 
@@ -212,7 +217,7 @@ func (c *Client) doRefresh(ctx context.Context, cookieHeader string) (access, ne
 	if err != nil {
 		return "", "", err
 	}
-	req.Header = c.buildHeadersFor("", c.base+"/", true)
+	req.Header = c.buildHeadersFor("", c.origin()+"/", true)
 	req.Header.Set("Cookie", cookieHeader)
 
 	resp, err := c.http.Do(req)

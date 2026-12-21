@@ -347,13 +347,12 @@ func TestVideoLegacyPathRetired(t *testing.T) {
 	up := newVideoUpstream(t, 100)
 	h := newVideoServer(t, up, nil)
 
-	// 三代旧路径都要 410：更早的 generations、上一版的 canonical、以及它的查询/删除。
+	// 仍 410 的旧路径：更早的 generations、无 id 的 /v1/videos。
+	// （POST /v1/videos 与 GET/DELETE /v1/videos/{id} 现在是 OpenAI 兼容适配层，
+	//  见 openai_videos.go 与 openai_videos_test.go。）
 	for _, probe := range []struct{ method, path string }{
 		{http.MethodPost, "/v1/videos/generations"},
-		{http.MethodPost, "/v1/videos"},
-		{http.MethodGet, "/v1/videos/cgt-1"},
-		{http.MethodDelete, "/v1/videos/cgt-1"},
-		{http.MethodGet, "/v1/videos/cgt-1/content"},
+		{http.MethodGet, "/v1/videos"},
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(probe.method, probe.path, strings.NewReader(`{"prompt":"猫"}`)))

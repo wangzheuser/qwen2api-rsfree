@@ -117,7 +117,7 @@ func (c *Client) creditHistory(ctx context.Context, cred string, pageSize int) (
 		return nil, err
 	}
 	// 跨站端点：Sec-Fetch-Site / x-request-origin 与业务域不同（同 auth 域的处理）。
-	req.Header = c.buildHeadersFor(cred, c.cfg.BaseURL+"/settings/usage-billing", true)
+	req.Header = c.buildHeadersFor(cred, c.origin()+"/settings/usage-billing", true)
 	req.Header.Del("Content-Type") // GET 不带体，页面也不发
 
 	resp, err := c.http.Do(req)

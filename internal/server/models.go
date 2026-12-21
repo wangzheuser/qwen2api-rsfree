@@ -23,6 +23,11 @@ type ModelInfo struct {
 	OwnedBy string `json:"owned_by"`
 	Title   string `json:"title,omitempty"`
 	Media   string `json:"media,omitempty"`
+	// Kind 模型类别（"image" / "video"）：给按 kind 识别生成模型的客户端
+	// （magpie 等）用。文本模型不填（omitempty）。
+	// 与 Media 的关系：Media 是网关自己的口径（text/image/video），Kind 是
+	// 外部客户端的口径（magpie 读 "kind": "image" | "video"）。
+	Kind string `json:"kind,omitempty"`
 	// Thinking 上游是否支持思考档（false ⇒ fast 之外的两档无意义）。
 	Thinking bool `json:"thinking"`
 	Vision   bool `json:"vision"`
@@ -157,7 +162,10 @@ func (c *ModelCache) refresh(ctx context.Context) {
 		c.mu.Unlock()
 		return
 	}
-	entries, err := c.up.ListModels(ctx, acct.Token)
+	// 代理开启且 direct_when_missing=false 时，模型清单也必须带账号上下文，
+	// 否则 proxyRouter 会拒绝（"缺少账号上下文"）。
+	actx := upstream.WithAccount(ctx, acct.Name)
+	entries, err := c.up.ListModels(actx, acct.Token)
 	// 顺带拉 Agent 底座清单：同一个号、同一个 TTL，多一次 GET 换"自动发现"。
 	// 失败不影响主清单（agents 保持上一份，不再更新即可）。
 	var agents []upstream.ModelEntry
@@ -168,7 +176,7 @@ func (c *ModelCache) refresh(ctx context.Context) {
 		// 所以 cookie 形态干脆不问，免得把"没权限"误读成"上游没有 agent 模型"。
 		if agentCredOK(acct.Token) {
 			var aerr error
-			agents, aerr = c.up.ListAgentModels(ctx, acct.Token)
+			agents, aerr = c.up.ListAgentModels(actx, acct.Token)
 			if aerr != nil {
 				// 🔴 必须打出来：这个清单决定"上游上新能不能自动发现"，静默失败
 				// 的表现就是"新模型永远不出现"，而日志里一片干净。
