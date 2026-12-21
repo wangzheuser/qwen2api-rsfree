@@ -1,28 +1,25 @@
 {
   "listen": ":8400",
   "api_keys": [
-    "<旧 data/api_keys.json 的第 1 把 key（gen_config.py 自动填入）>",
-    "<旧 data/api_keys.json 的第 2 把 key（gen_config.py 自动填入）>"
+    "<api-key-1>",
+    "<api-key-2>"
   ],
   "default_model": "qwen3.7-plus",
   "default_thinking": "auto",
   "model_aliases": {
     "gpt-3.5-turbo": "qwen3.8-omni-flash",
     "o1-mini": "qwen3.8-omni-flash",
-    "claude-3-haiku": "qwen3.8-omni-flash",
-    "gemini-2.5-flash": "qwen3.8-omni-flash",
-    "gpt-4o-mini": "qwen3.8-omni-flash",
-    "gpt-4.1-mini": "qwen3.8-omni-flash",
-    "o3-mini": "qwen3.8-omni-flash",
-    "qwen-turbo": "qwen3.8-omni-flash",
     "claude-opus-4-6": "qwen3.7-plus",
     "claude-3-sonnet": "qwen3.7-plus",
+    "claude-3-haiku": "qwen3.8-omni-flash",
+    "gemini-2.5-flash": "qwen3.8-omni-flash",
     "qwen-plus": "qwen3.7-plus",
     "gpt-4-turbo": "qwen3.7-plus",
     "o1": "qwen3.7-plus",
     "claude-3-opus": "qwen3.7-plus",
     "gemini-2.5-pro": "qwen3.7-plus",
     "gpt-4o": "qwen3.7-plus",
+    "gpt-4o-mini": "qwen3.8-omni-flash",
     "gpt-4": "qwen3.7-plus",
     "gpt-5": "qwen3.7-plus",
     "claude-sonnet-4-5": "qwen3.7-plus",
@@ -30,7 +27,10 @@
     "qwen": "qwen3.7-plus",
     "qwen-max": "qwen3.7-plus",
     "gpt-4.1": "qwen3.7-plus",
+    "gpt-4.1-mini": "qwen3.8-omni-flash",
     "o3": "qwen3.7-plus",
+    "o3-mini": "qwen3.8-omni-flash",
+    "qwen-turbo": "qwen3.8-omni-flash",
     "deepseek-chat": "qwen3.7-plus",
     "deepseek-reasoner": "qwen3.7-plus"
   },
@@ -41,22 +41,24 @@
   "image_timeout_s": 300,
   "blob_base_url": "https://qwen2api.codeai.de5.net",
   "panel": {
-    "key": "<随机生成的面板密钥，不要与 api_keys 相同>",
+    "key": "<panel-key>",
     "session_hours": 720
   },
   "upstream": {
-    "base_url": "https://chat.qwen.ai",
+    "base_url": "http://172.17.0.1:8790",
     "auth_base_url": "https://auth.qwen.ai",
     "entitlement_base_url": "https://sg-entitlement.qwen.com",
-    "version": "0.3.26",
+    "version": "0.3.67",
     "timeout_s": 180,
     "connect_timeout_s": 20,
     "proxy": {
       "enabled": true,
       "url_template": "socks5h://jp.{account}:{password}@172.17.0.1:9200",
       "direct_when_missing": false,
-      "account_name_sep": "--"
-    }
+      "account_name_sep": "--",
+      "direct_private_hosts": true
+    },
+    "origin": "https://chat.qwen.ai"
   },
   "pool": {
     "max_rotate": 3,
@@ -66,12 +68,14 @@
     "max_image_per_day": 6,
     "max_video_per_day": 1,
     "keepalive": {
-      "adopt_per_min": 12
+      "adopt_per_min": 2,
+      "target_min": 32,
+      "hot_rotate_s": 3600
     }
   },
   "bootstrap": {
     "timeout_s": 900,
-    "max_signin": 200,
+    "max_signin": 1,
     "signin_per_min": 12,
     "mark_auth_on_timeout": false,
     "adopt_all": true
