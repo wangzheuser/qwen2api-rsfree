@@ -121,3 +121,20 @@
   - 新增 `task_ctx`：提交响应里的 `task_id`（`data.task_id` 或 `data.messages[].extra.wanx.task_id`）绑定到处理它的 ctx；`_pick_ctx` 对 `/api/v2/task/status/{id}` 优先用该 ctx。
 - 验证：旧任务 `cgt-20261221201049-3ca346e0` 强制 refresh → `succeeded`，`/v1/videos/{id}` → `completed`，`/content` 下载 200（1.79MB mp4）。
 - 注意：relay 重启会丢 `task_ctx`（内存）；未完成任务的查询会退化为 ctx 轮询（多试几次即可命中，rsfree 2s 节流会重试）。
+
+## 2026-12-21 删除旧镜像
+
+- 删除未使用的历史镜像：`qwen2api-rsfree:fork-v0.0.119-4`（sha256:41987fcecb4d…）、`qwen2api-rsfree:fork-v0.0.119-5`（sha256:4b9fdc9247fc…），各 203MB。
+- 保留当前运行镜像：`qwen2api-rsfree:fork-v0.0.119-6`（sha256:371d7387bda7…）。
+- 验证：`qwen2api-v2` healthy，`/readyz` 200，公网 `/v1/models`（带 key）200（11 个模型），relay `/healthz` 200，`qwen-browser-relay` active。
+
+## 2026-12-21 支持 Responses 内置 web_search（magpie 代搜）
+
+- 现象：magpie 把 qwen2api 配成代搜供应商（provider `searches: true`）后，搜索请求报 400 `tools[0].name="" 非法（只允许字母/数字/下划线/连字符，1~64 字符）`。
+- 根因：magpie 代搜把 Anthropic 的 `web_search_20250305` 转成 Responses 的 `{"type":"web_search"}`；qwen2api 把 `tools` 全当客户端 function 工具，`{"type":"web_search"}` 没有 name → `toolcall.Validate` 400。qwen2api 原本只支持 function 工具（prompt 模拟），不支持内置检索。
+- 修复（fork 提交 `wqp-dev`，镜像 `qwen2api-rsfree:fork-v0.0.119-7`，sha256:c0e764f89ca309e38f58091b593bcfd3eb6d73770a90a4a9fd576dfabecf595b）：
+  - `internal/toolcall/toolcall.go`：`Tool` 增加 `Type` 字段 + `IsBuiltin()` / `IsWebSearch()`。
+  - `internal/server/responses.go`：识别内置工具（`web_search` / `web_search_preview`）不进 Validate/函数模拟；补 system 提示要求联网搜索并给 URL；非流式 output 前置 `web_search_call`（`action.query` + 从回答提取的 `action.sources` URL）；流式发 `response.output_item.added` + `response.output_item.done`（带 sources）；`web_search_call` / `reasoning` 回放项忽略。
+  - `README.md` 更新说明；新增 `internal/server/responses_websearch_test.go`。
+- 验证：`go test ./internal/server/ -run 'TestResponses|TestSearchQueryOf|TestExtractSourceURLs'` 通过（全量仅基线 `TestPoolEgressIPExpires` 失败）；us 上 `POST /v1/responses` 带 `{"type":"web_search"}` 返回 200，output 含 `web_search_call` + `message`（sources 5 条）；流式同样含 `web_search_call` 与 sources；magpie 代搜一次成功（usage: status=200, kind=web_search, 41s），搜索结果显示来源链接。
+- 注意：搜索由上游 `feature_config.auto_search` 执行（三档默认 true），没有外部搜索引擎；是否触发由模型决定；sources 从回答正文的 URL 提取（无 URL 则为空）。

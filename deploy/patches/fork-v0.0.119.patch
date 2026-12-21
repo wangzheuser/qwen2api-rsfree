@@ -1,3 +1,31 @@
+diff --git a/README.md b/README.md
+index 1ca18a7..b44bc73 100644
+--- a/README.md
++++ b/README.md
+@@ -495,7 +495,14 @@ Claude Code / Cline 这类客户端把 Base URL 指向本服务即可。按 Anth
+ 
+ 供 Codex 之类只认 Responses 的客户端接入。文本与客户端函数调用都支持：`tools` 走与
+ chat 同一套翻译，产出 `function_call` 输出项；`function_call` / `function_call_output`
+-回传项会渲染进 prompt（见「工具调用」一节）。内置检索（`web_search` 等）仍不支持。
++回传项会渲染进 prompt（见「工具调用」一节）。
++
++内置 `web_search`（含 `web_search_preview`）不再报 `tools[0].name=""` 400：它被识别为
++联网搜索，交给上游 `feature_config.auto_search`（默认开启）执行，并在响应里补一个
++`web_search_call` 输出项（`action.query` + 从回答正文提取的 `action.sources` URL）；
++流式同样会发 `response.output_item.done`。其它内置工具（`file_search`、
++`computer_use` 等）忽略。注意：搜索由模型决定是否触发，没有外部搜索引擎；回答里
++没有 URL 时 `action.sources` 为空。
+ 
+ ### 工具调用（`tools`）怎么走
+ 
+@@ -554,6 +561,7 @@ POST /v1/chat/completions
+ | `tool_choice: "none"` | 协议块不注入，本轮按普通对话回答（同时打警告头） |
+ | 服务端 `tool_calls.enabled=false` | 忽略 `tools`，按普通对话回答，并打警告头说明未生效 |
+ | 模型是 `*-agent` 且带 `tools` | 降级到底座普通模型。实测 `qwen3.8-flash-agent` 收到 `get_weather` 会回「我没有这个工具」，然后改用**自带联网搜索**代偿——客户端工具永远不触发，却拿到一个看似完成的结果（比报错更难查） |
++| Responses 内置 `web_search` | 不进函数工具校验/模拟：走上游 `auto_search`，补 `web_search_call` 输出项（见「`POST /v1/responses`」）。`file_search` 等其它内置工具忽略 |
+ | 单轮工具数 / schema 体积 | 默认预算 256 个 / 32KB（`tool_calls.max_tools` / `max_schema_bytes`）。**超限只降级**：本轮跳过工具模拟、模型按原样跑（agent 仍是 agent），并在警告头说明——**不返回 400**。只有**名字非法/重名**才 400（那是客户端 bug） |
+ 
+ ### 错误语义（客户端看到什么）
 diff --git a/cmd/server/main.go b/cmd/server/main.go
 index 6236fdb..82f49be 100644
 --- a/cmd/server/main.go
@@ -842,6 +870,192 @@ index 0000000..86c70ad
 +		t.Fatalf("null 应返回 nil，得到 %v", *got)
 +	}
 +}
+diff --git a/internal/server/responses.go b/internal/server/responses.go
+index 32445b7..88204fc 100644
+--- a/internal/server/responses.go
++++ b/internal/server/responses.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"regexp"
+ 	"strings"
+ 	"time"
+ 
+@@ -19,7 +20,10 @@ import (
+ //
+ // 文本与客户端函数调用（tools）都支持。工具走与 chat 同一套翻译
+ // （internal/toolcall）：进把 schema 写进 prompt，出把 JSON 解析成
+-// function_call 输出项。内置检索（web_search 等）仍不支持。
++// function_call 输出项。OpenAI Responses 的内置检索工具（{"type":"web_search"}）
++// 不走函数调用模拟：它被识别为联网搜索，交给上游 feature_config.auto_search
++// （默认开启）执行，响应里补一个 web_search_call 输出项（带来源 URL）。
++// 其它内置工具（file_search、computer_use 等）忽略，不报 400。
+ 
+ type responsesRequest struct {
+ 	Model        string          `json:"model"`
+@@ -43,7 +47,23 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	// 工具调用：与 chat 门同一套翻译，协议块作为最后一条 system 注入。
++	// 内置工具（web_search 等，没有 name）不是客户端函数工具：不进
++	// Validate（空 name 会 400），联网搜索交给上游 auto_search 执行。
+ 	tools := req.Tools
++	webSearch := false
++	if len(tools) > 0 {
++		kept := make([]toolcall.Tool, 0, len(tools))
++		for _, t := range tools {
++			if t.IsBuiltin() {
++				if t.IsWebSearch() {
++					webSearch = true
++				}
++				continue
++			}
++			kept = append(kept, t)
++		}
++		tools = kept
++	}
+ 	var toolNote string
+ 	if len(tools) > 0 {
+ 		if !s.conf().ToolCallEnabled() {
+@@ -63,6 +83,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+ 	if proto := toolcall.Prompt(tools, toolcall.ParseChoice(req.ToolChoice)); proto != "" {
+ 		msgs = append(msgs, ChatMessage{Role: "system", Content: mustJSON(proto)})
+ 	}
++	if webSearch {
++		msgs = append(msgs, ChatMessage{Role: "system", Content: mustJSON(webSearchHint)})
++	}
+ 	if len(tools) > 0 {
+ 		warns := []string{"工具调用由网关模拟（上游无函数调用通道）：模型可能不遵守协议，解析失败会退回纯文本"}
+ 		if toolNote != "" {
+@@ -144,7 +167,10 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+ 				toolCalls, text = calls, rest
+ 			}
+ 		}
+-		output := make([]any, 0, len(toolCalls)+1)
++		output := make([]any, 0, len(toolCalls)+2)
++		if webSearch {
++			output = append(output, responsesWebSearchItem(searchQueryOf(flat.LastUser), extractSourceURLs(text)))
++		}
+ 		if text != "" || len(toolCalls) == 0 {
+ 			output = append(output, responsesMessageItem(msgID, text))
+ 		}
+@@ -196,7 +222,24 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+ 		text        strings.Builder
+ 		outputIdx   int
+ 		outputs     []any
++		wsIdx       = -1
++		wsID        string
+ 	)
++	// 带内置 web_search 时先开 web_search_call 项（output_index 0），回答
++	// 结束后再补 action.sources 收口；magpie 的流式解析只认 output_item.done，
++	// 所以 KSearch 事件会出现在文本之后（searchWith 不要求顺序）。
++	if webSearch {
++		wsIdx = outputIdx
++		wsID = "ws_" + strings.ReplaceAll(upstream.UUID(), "-", "")[:24]
++		emit("response.output_item.added", map[string]any{
++			"output_index": wsIdx,
++			"item": map[string]any{
++				"id": wsID, "type": "web_search_call", "status": "in_progress",
++				"action": map[string]any{"type": "search", "query": searchQueryOf(flat.LastUser)},
++			},
++		})
++		outputIdx++
++	}
+ 	startMessage := func() {
+ 		if textStarted {
+ 			return
+@@ -305,6 +348,12 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+ 		outputs = append(outputs, item)
+ 		outputIdx++
+ 	}
++	if webSearch {
++		item := responsesWebSearchItem(searchQueryOf(flat.LastUser), extractSourceURLs(text.String()))
++		item["id"] = wsID
++		emit("response.output_item.done", map[string]any{"output_index": wsIdx, "item": item})
++		outputs = append(outputs, item)
++	}
+ 	emit("response.completed", map[string]any{
+ 		"response": map[string]any{
+ 			"id": id, "object": "response", "created_at": created, "model": model, "status": "completed",
+@@ -315,6 +364,67 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+ 	flusher.Flush()
+ }
+ 
++// webSearchHint 是带内置 web_search 工具时补的 system 提示。
++//
++// 上游没有函数调用通道，联网搜索由 feature_config.auto_search（三档都
++// 默认开启）执行；但 auto_search 由模型自己决定是否真的搜，明确要求更
++// 可靠（docs/UPSTREAM.md §4.8）。
++const webSearchHint = "本轮启用了内置 web_search（联网搜索）：请先联网搜索用户的问题，再依据搜索结果回答，并在回答中给出带 URL 的来源链接。不要输出函数调用 JSON。"
++
++// searchQueryOf 取搜索词：magpie 的代搜请求形如
++// "Search the web for: <query>"，去掉前缀更干净；没有就原样返回。
++func searchQueryOf(lastUser string) string {
++	q := strings.TrimSpace(lastUser)
++	const prefix = "search the web for:"
++	if len(q) > len(prefix) && strings.EqualFold(q[:len(prefix)], prefix) {
++		q = strings.TrimSpace(q[len(prefix):])
++	}
++	if q == "" {
++		q = "web search"
++	}
++	return q
++}
++
++// sourceURLRe 抓正文里的来源链接（Markdown 链接和裸 URL 都能命中）。
++var sourceURLRe = regexp.MustCompile(`https?://[^\s<>"'）)\]}，。；、]+`)
++
++// extractSourceURLs 从回答正文提取来源 URL，去重、限 20 条。
++func extractSourceURLs(text string) []string {
++	seen := map[string]bool{}
++	out := make([]string, 0, 8)
++	for _, u := range sourceURLRe.FindAllString(text, -1) {
++		u = strings.TrimRight(u, ".,;:!?)]}，。；：！？）】")
++		if u == "" || seen[u] {
++			continue
++		}
++		seen[u] = true
++		out = append(out, u)
++		if len(out) >= 20 {
++			break
++		}
++	}
++	return out
++}
++
++// responsesWebSearchItem 是 Responses 的 web_search_call 输出项：magpie 等
++// 客户端据此把这一轮认成"真的搜了"，action.sources 里的 URL 就是搜索来源。
++func responsesWebSearchItem(query string, sources []string) map[string]any {
++	action := map[string]any{"type": "search", "query": query}
++	if len(sources) > 0 {
++		ss := make([]any, 0, len(sources))
++		for _, u := range sources {
++			ss = append(ss, map[string]any{"type": "url", "url": u})
++		}
++		action["sources"] = ss
++	}
++	return map[string]any{
++		"id":     "ws_" + strings.ReplaceAll(upstream.UUID(), "-", "")[:24],
++		"type":   "web_search_call",
++		"status": "completed",
++		"action": action,
++	}
++}
++
+ // responsesMessageItem assistant 文本输出项。
+ func responsesMessageItem(id, text string) map[string]any {
+ 	return map[string]any{
+@@ -389,6 +499,9 @@ func responsesToChat(req responsesRequest) ([]ChatMessage, error) {
+ 	}
+ 	for _, it := range items {
+ 		switch it.Type {
++		case "web_search_call", "reasoning":
++			// 搜索/思考回放项：不含对话文本，忽略（否则会变成一条空 user 消息）。
++			continue
+ 		case "function_call":
+ 			// 上一轮 assistant 发起的调用：拍平时要渲染成「调用工具」，
+ 			// 否则模型看到后面的 function_call_output 会不知道它来自哪里。
 diff --git a/internal/server/server.go b/internal/server/server.go
 index 40287e1..112b1c1 100644
 --- a/internal/server/server.go
@@ -883,6 +1097,52 @@ index 6122a21..720bf78 100644
  	} {
  		rec := httptest.NewRecorder()
  		h.ServeHTTP(rec, httptest.NewRequest(probe.method, probe.path, strings.NewReader(`{"prompt":"猫"}`)))
+diff --git a/internal/toolcall/toolcall.go b/internal/toolcall/toolcall.go
+index ab44bd0..a2ebd53 100644
+--- a/internal/toolcall/toolcall.go
++++ b/internal/toolcall/toolcall.go
+@@ -123,6 +123,9 @@ func (l Limits) Fit(tools []Tool) ([]Tool, string) {
+ 
+ // Tool 客户端提供的工具定义（OpenAI / Anthropic 两家的字段并集）。
+ type Tool struct {
++	// Type 原始 type 字段：function（或缺省）= 客户端函数工具；
++	// web_search / web_search_preview 等 = 服务端内置工具（没有 name）。
++	Type        string `json:"type,omitempty"`
+ 	Name        string `json:"name"`
+ 	Description string `json:"description,omitempty"`
+ 	// Parameters JSON Schema；缺省按"无参数"处理（渲染时给 {}）。
+@@ -131,6 +134,22 @@ type Tool struct {
+ 	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+ }
+ 
++// IsBuiltin 是否是服务端内置工具（不是客户端函数工具）。
++//
++// OpenAI Responses 的内置工具（web_search、file_search、computer_use 等）
++// 没有 name；Anthropic 的服务端工具（web_search_20250305 等）有 name 但
++// type 也不是 function。它们不能走 toolcall.Validate（空 name 会 400），
++// 也不是要注入 prompt 的模拟函数调用。
++func (t Tool) IsBuiltin() bool {
++	return t.Type != "" && t.Type != "function"
++}
++
++// IsWebSearch 是否是联网搜索内置工具（OpenAI 的 web_search /
++// web_search_preview，Anthropic 的 web_search_20250305 等）。
++func (t Tool) IsWebSearch() bool {
++	return strings.HasPrefix(t.Type, "web_search")
++}
++
+ // Schema 取参数 schema：parameters 优先，其次 input_schema，都没有给空对象。
+ func (t Tool) Schema() json.RawMessage {
+ 	for _, raw := range []json.RawMessage{t.Parameters, t.InputSchema} {
+@@ -166,6 +185,8 @@ func (t *Tool) UnmarshalJSON(b []byte) error {
+ 		return err
+ 	}
+ 	*t = Tool{}
++	// Type 保留原始值（function / web_search / web_search_preview …）。
++	t.Type = raw.Type
+ 	// OpenAI 包了一层 function：以里层为准，里层没写的字段回落外层。
+ 	if raw.Function != nil && strings.TrimSpace(raw.Function.Name) != "" {
+ 		t.Name = raw.Function.Name
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
 index 4136553..696d924 100644
 --- a/internal/upstream/client.go

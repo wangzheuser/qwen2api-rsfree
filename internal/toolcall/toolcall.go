@@ -123,12 +123,31 @@ func (l Limits) Fit(tools []Tool) ([]Tool, string) {
 
 // Tool 客户端提供的工具定义（OpenAI / Anthropic 两家的字段并集）。
 type Tool struct {
+	// Type 原始 type 字段：function（或缺省）= 客户端函数工具；
+	// web_search / web_search_preview 等 = 服务端内置工具（没有 name）。
+	Type        string `json:"type,omitempty"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	// Parameters JSON Schema；缺省按"无参数"处理（渲染时给 {}）。
 	Parameters json.RawMessage `json:"parameters,omitempty"`
 	// InputSchema Anthropic 形态（/v1/messages 的 tools[].input_schema）。
 	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+}
+
+// IsBuiltin 是否是服务端内置工具（不是客户端函数工具）。
+//
+// OpenAI Responses 的内置工具（web_search、file_search、computer_use 等）
+// 没有 name；Anthropic 的服务端工具（web_search_20250305 等）有 name 但
+// type 也不是 function。它们不能走 toolcall.Validate（空 name 会 400），
+// 也不是要注入 prompt 的模拟函数调用。
+func (t Tool) IsBuiltin() bool {
+	return t.Type != "" && t.Type != "function"
+}
+
+// IsWebSearch 是否是联网搜索内置工具（OpenAI 的 web_search /
+// web_search_preview，Anthropic 的 web_search_20250305 等）。
+func (t Tool) IsWebSearch() bool {
+	return strings.HasPrefix(t.Type, "web_search")
 }
 
 // Schema 取参数 schema：parameters 优先，其次 input_schema，都没有给空对象。
@@ -166,6 +185,8 @@ func (t *Tool) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	*t = Tool{}
+	// Type 保留原始值（function / web_search / web_search_preview …）。
+	t.Type = raw.Type
 	// OpenAI 包了一层 function：以里层为准，里层没写的字段回落外层。
 	if raw.Function != nil && strings.TrimSpace(raw.Function.Name) != "" {
 		t.Name = raw.Function.Name

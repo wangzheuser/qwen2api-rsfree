@@ -495,7 +495,14 @@ Claude Code / Cline 这类客户端把 Base URL 指向本服务即可。按 Anth
 
 供 Codex 之类只认 Responses 的客户端接入。文本与客户端函数调用都支持：`tools` 走与
 chat 同一套翻译，产出 `function_call` 输出项；`function_call` / `function_call_output`
-回传项会渲染进 prompt（见「工具调用」一节）。内置检索（`web_search` 等）仍不支持。
+回传项会渲染进 prompt（见「工具调用」一节）。
+
+内置 `web_search`（含 `web_search_preview`）不再报 `tools[0].name=""` 400：它被识别为
+联网搜索，交给上游 `feature_config.auto_search`（默认开启）执行，并在响应里补一个
+`web_search_call` 输出项（`action.query` + 从回答正文提取的 `action.sources` URL）；
+流式同样会发 `response.output_item.done`。其它内置工具（`file_search`、
+`computer_use` 等）忽略。注意：搜索由模型决定是否触发，没有外部搜索引擎；回答里
+没有 URL 时 `action.sources` 为空。
 
 ### 工具调用（`tools`）怎么走
 
@@ -554,6 +561,7 @@ POST /v1/chat/completions
 | `tool_choice: "none"` | 协议块不注入，本轮按普通对话回答（同时打警告头） |
 | 服务端 `tool_calls.enabled=false` | 忽略 `tools`，按普通对话回答，并打警告头说明未生效 |
 | 模型是 `*-agent` 且带 `tools` | 降级到底座普通模型。实测 `qwen3.8-flash-agent` 收到 `get_weather` 会回「我没有这个工具」，然后改用**自带联网搜索**代偿——客户端工具永远不触发，却拿到一个看似完成的结果（比报错更难查） |
+| Responses 内置 `web_search` | 不进函数工具校验/模拟：走上游 `auto_search`，补 `web_search_call` 输出项（见「`POST /v1/responses`」）。`file_search` 等其它内置工具忽略 |
 | 单轮工具数 / schema 体积 | 默认预算 256 个 / 32KB（`tool_calls.max_tools` / `max_schema_bytes`）。**超限只降级**：本轮跳过工具模拟、模型按原样跑（agent 仍是 agent），并在警告头说明——**不返回 400**。只有**名字非法/重名**才 400（那是客户端 bug） |
 
 ### 错误语义（客户端看到什么）

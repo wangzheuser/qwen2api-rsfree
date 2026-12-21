@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,7 +20,10 @@ import (
 //
 // 文本与客户端函数调用（tools）都支持。工具走与 chat 同一套翻译
 // （internal/toolcall）：进把 schema 写进 prompt，出把 JSON 解析成
-// function_call 输出项。内置检索（web_search 等）仍不支持。
+// function_call 输出项。OpenAI Responses 的内置检索工具（{"type":"web_search"}）
+// 不走函数调用模拟：它被识别为联网搜索，交给上游 feature_config.auto_search
+// （默认开启）执行，响应里补一个 web_search_call 输出项（带来源 URL）。
+// 其它内置工具（file_search、computer_use 等）忽略，不报 400。
 
 type responsesRequest struct {
 	Model        string          `json:"model"`
@@ -43,7 +47,23 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 工具调用：与 chat 门同一套翻译，协议块作为最后一条 system 注入。
+	// 内置工具（web_search 等，没有 name）不是客户端函数工具：不进
+	// Validate（空 name 会 400），联网搜索交给上游 auto_search 执行。
 	tools := req.Tools
+	webSearch := false
+	if len(tools) > 0 {
+		kept := make([]toolcall.Tool, 0, len(tools))
+		for _, t := range tools {
+			if t.IsBuiltin() {
+				if t.IsWebSearch() {
+					webSearch = true
+				}
+				continue
+			}
+			kept = append(kept, t)
+		}
+		tools = kept
+	}
 	var toolNote string
 	if len(tools) > 0 {
 		if !s.conf().ToolCallEnabled() {
@@ -62,6 +82,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	if proto := toolcall.Prompt(tools, toolcall.ParseChoice(req.ToolChoice)); proto != "" {
 		msgs = append(msgs, ChatMessage{Role: "system", Content: mustJSON(proto)})
+	}
+	if webSearch {
+		msgs = append(msgs, ChatMessage{Role: "system", Content: mustJSON(webSearchHint)})
 	}
 	if len(tools) > 0 {
 		warns := []string{"工具调用由网关模拟（上游无函数调用通道）：模型可能不遵守协议，解析失败会退回纯文本"}
@@ -144,7 +167,10 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 				toolCalls, text = calls, rest
 			}
 		}
-		output := make([]any, 0, len(toolCalls)+1)
+		output := make([]any, 0, len(toolCalls)+2)
+		if webSearch {
+			output = append(output, responsesWebSearchItem(searchQueryOf(flat.LastUser), extractSourceURLs(text)))
+		}
 		if text != "" || len(toolCalls) == 0 {
 			output = append(output, responsesMessageItem(msgID, text))
 		}
@@ -196,7 +222,24 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		text        strings.Builder
 		outputIdx   int
 		outputs     []any
+		wsIdx       = -1
+		wsID        string
 	)
+	// 带内置 web_search 时先开 web_search_call 项（output_index 0），回答
+	// 结束后再补 action.sources 收口；magpie 的流式解析只认 output_item.done，
+	// 所以 KSearch 事件会出现在文本之后（searchWith 不要求顺序）。
+	if webSearch {
+		wsIdx = outputIdx
+		wsID = "ws_" + strings.ReplaceAll(upstream.UUID(), "-", "")[:24]
+		emit("response.output_item.added", map[string]any{
+			"output_index": wsIdx,
+			"item": map[string]any{
+				"id": wsID, "type": "web_search_call", "status": "in_progress",
+				"action": map[string]any{"type": "search", "query": searchQueryOf(flat.LastUser)},
+			},
+		})
+		outputIdx++
+	}
 	startMessage := func() {
 		if textStarted {
 			return
@@ -305,6 +348,12 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		outputs = append(outputs, item)
 		outputIdx++
 	}
+	if webSearch {
+		item := responsesWebSearchItem(searchQueryOf(flat.LastUser), extractSourceURLs(text.String()))
+		item["id"] = wsID
+		emit("response.output_item.done", map[string]any{"output_index": wsIdx, "item": item})
+		outputs = append(outputs, item)
+	}
 	emit("response.completed", map[string]any{
 		"response": map[string]any{
 			"id": id, "object": "response", "created_at": created, "model": model, "status": "completed",
@@ -313,6 +362,67 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 	flusher.Flush()
+}
+
+// webSearchHint 是带内置 web_search 工具时补的 system 提示。
+//
+// 上游没有函数调用通道，联网搜索由 feature_config.auto_search（三档都
+// 默认开启）执行；但 auto_search 由模型自己决定是否真的搜，明确要求更
+// 可靠（docs/UPSTREAM.md §4.8）。
+const webSearchHint = "本轮启用了内置 web_search（联网搜索）：请先联网搜索用户的问题，再依据搜索结果回答，并在回答中给出带 URL 的来源链接。不要输出函数调用 JSON。"
+
+// searchQueryOf 取搜索词：magpie 的代搜请求形如
+// "Search the web for: <query>"，去掉前缀更干净；没有就原样返回。
+func searchQueryOf(lastUser string) string {
+	q := strings.TrimSpace(lastUser)
+	const prefix = "search the web for:"
+	if len(q) > len(prefix) && strings.EqualFold(q[:len(prefix)], prefix) {
+		q = strings.TrimSpace(q[len(prefix):])
+	}
+	if q == "" {
+		q = "web search"
+	}
+	return q
+}
+
+// sourceURLRe 抓正文里的来源链接（Markdown 链接和裸 URL 都能命中）。
+var sourceURLRe = regexp.MustCompile(`https?://[^\s<>"'）)\]}，。；、]+`)
+
+// extractSourceURLs 从回答正文提取来源 URL，去重、限 20 条。
+func extractSourceURLs(text string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, 8)
+	for _, u := range sourceURLRe.FindAllString(text, -1) {
+		u = strings.TrimRight(u, ".,;:!?)]}，。；：！？）】")
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		out = append(out, u)
+		if len(out) >= 20 {
+			break
+		}
+	}
+	return out
+}
+
+// responsesWebSearchItem 是 Responses 的 web_search_call 输出项：magpie 等
+// 客户端据此把这一轮认成"真的搜了"，action.sources 里的 URL 就是搜索来源。
+func responsesWebSearchItem(query string, sources []string) map[string]any {
+	action := map[string]any{"type": "search", "query": query}
+	if len(sources) > 0 {
+		ss := make([]any, 0, len(sources))
+		for _, u := range sources {
+			ss = append(ss, map[string]any{"type": "url", "url": u})
+		}
+		action["sources"] = ss
+	}
+	return map[string]any{
+		"id":     "ws_" + strings.ReplaceAll(upstream.UUID(), "-", "")[:24],
+		"type":   "web_search_call",
+		"status": "completed",
+		"action": action,
+	}
 }
 
 // responsesMessageItem assistant 文本输出项。
@@ -389,6 +499,9 @@ func responsesToChat(req responsesRequest) ([]ChatMessage, error) {
 	}
 	for _, it := range items {
 		switch it.Type {
+		case "web_search_call", "reasoning":
+			// 搜索/思考回放项：不含对话文本，忽略（否则会变成一条空 user 消息）。
+			continue
 		case "function_call":
 			// 上一轮 assistant 发起的调用：拍平时要渲染成「调用工具」，
 			// 否则模型看到后面的 function_call_output 会不知道它来自哪里。
