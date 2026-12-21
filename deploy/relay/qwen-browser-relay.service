@@ -1,0 +1,17 @@
+[Unit]
+Description=Qwen browser relay (Playwright + Chrome headless, page-fetch through WAF)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/qwen-browser-relay
+Environment=RELAY_ACCOUNTS=0,1
+Environment=RELAY_LISTEN=172.17.0.1:8790
+ExecStart=/opt/qwen-browser-test/.venv/bin/python /opt/qwen-browser-relay/qwen_browser_relay_v2.py
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

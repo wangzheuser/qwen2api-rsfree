@@ -1,0 +1,1171 @@
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 6236fdb..82f49be 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -77,6 +77,13 @@ func main() {
+ 	if accs, err := config.LoadAccountsOverride(accPath); err != nil {
+ 		log.Printf("[qwen2api] ⚠️ %v —— 本次仍用 config.json 的账号，但面板里的删除可能在重启后复活", err)
+ 	} else if accs != nil {
++		// accounts.json 不经过 config.normalize：空 name 在这里补齐，
++		// 否则整池账号名都是空串，按名查找/状态落盘全乱。
++		for i := range accs {
++			if strings.TrimSpace(accs[i].Name) == "" {
++				accs[i].Name = fmt.Sprintf("acct-%d", i+1)
++			}
++		}
+ 		cfg.Accounts = accs
+ 		log.Printf("[qwen2api] 账号清单由面板托管：%s（%d 个）", accPath, len(accs))
+ 	}
+@@ -175,28 +182,67 @@ func bootstrapAccounts(cfg config.Config, p *pool.Pool, up *upstream.Client) {
+ 	if len(cfg.Accounts) == 0 {
+ 		return
+ 	}
+-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
++	bs := cfg.Bootstrap
++	timeout := bs.TimeoutS
++	if timeout <= 0 {
++		timeout = 60
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+ 	defer cancel()
+ 
++	// 启动批量登录的可选限速（signin_per_min > 0 时按固定间隔放行一个）。
++	var signInGate <-chan time.Time
++	if bs.SignInPerMin > 0 {
++		ticker := time.NewTicker(time.Duration(60/bs.SignInPerMin) * time.Second)
++		defer ticker.Stop()
++		signInGate = ticker.C
++	}
++
+ 	// 并发上限：账号从 10 个涨到 3000 个后，"每个号一个 goroutine"会在启动瞬间
+ 	// 打出几千个出站连接（每个还要过一条代理），本机 fd 与代理池都扛不住。
+ 	sem := make(chan struct{}, 8)
+ 	var wg sync.WaitGroup
++	signInBudget := bs.MaxSignIn
+ 	for _, a := range cfg.Accounts {
++		needSignIn := a.Token == ""
++		if needSignIn && bs.MaxSignIn > 0 {
++			if signInBudget <= 0 {
++				// 超出本次启动的登录预算：不登录也不 MarkAuth，
++				// 留给 keepalive 的 adopt 按限速慢慢补。
++				continue
++			}
++			signInBudget--
++		}
+ 		wg.Add(1)
+-		go func(a config.Account) {
++		go func(a config.Account, needSignIn bool) {
+ 			defer wg.Done()
++			if needSignIn && signInGate != nil {
++				select {
++				case <-signInGate:
++				case <-ctx.Done():
++					return
++				}
++			}
+ 			sem <- struct{}{}
+ 			defer func() { <-sem }()
+-			if a.Token == "" {
+-				cred, err := up.SignIn(upstream.WithAccount(ctx, a.Name), a.Email, a.Password)
++			if needSignIn {
++				access, refresh, err := up.SignInSession(upstream.WithAccount(ctx, a.Name), a.Email, a.Password)
+ 				if err != nil {
+ 					log.Printf("[qwen2api] 账号 %s 登录失败: %v", a.Name, err)
+-					p.MarkAuth(p.Get(a.Name), err.Error())
++					// 只有确定性认证失败（密码错/账号被拒）才停用；超时/网络错误
++					// 不代表账号坏了，留给 keepalive 的 adopt 重试。
++					// 403 除外：那多半是 WAF 挑战页/限流，不是账号问题，永久停用
++					// 会把好号误杀（与 adoptOne 的处置保持一致）。
++					if bs.MarkAuthOnTimeout || (upstream.KindOf(err) == upstream.KindAuth && upstream.StatusOf(err) != 403) {
++						p.MarkAuth(p.Get(a.Name), err.Error())
++					}
+ 					return
+ 				}
+-				p.SetToken(a.Name, cred)
+-				log.Printf("[qwen2api] 账号 %s 登录成功（cookie 形态）", a.Name)
++				p.SetToken(a.Name, access)
++				if refresh != "" {
++					p.SetRefresh(a.Name, refresh)
++				}
++				log.Printf("[qwen2api] 账号 %s 登录成功", a.Name)
+ 				return
+ 			}
+ 			// 凭据自带形态前缀（cookie:/bearer:）⇒ 形态已知，**不必再探**。
+@@ -209,12 +255,14 @@ func bootstrapAccounts(cfg config.Config, p *pool.Pool, up *upstream.Client) {
+ 			mode, err := up.DetectAuthMode(upstream.WithAccount(ctx, a.Name), a.Token)
+ 			if err != nil {
+ 				log.Printf("[qwen2api] 账号 %s 凭据探测失败: %v", a.Name, err)
+-				p.MarkAuth(p.Get(a.Name), err.Error())
++				if bs.MarkAuthOnTimeout || (upstream.KindOf(err) == upstream.KindAuth && upstream.StatusOf(err) != 403) {
++					p.MarkAuth(p.Get(a.Name), err.Error())
++				}
+ 				return
+ 			}
+ 			p.SetAuthMode(a.Name, mode)
+ 			log.Printf("[qwen2api] 账号 %s 凭据形态=%s", a.Name, mode)
+-		}(a)
++		}(a, needSignIn)
+ 	}
+ 	wg.Wait()
+ }
+diff --git a/internal/config/config.go b/internal/config/config.go
+index a1a3117..15ad8a3 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -49,8 +49,12 @@ type Upstream struct {
+ 	// 🔴 它是**第三个域名**：余额/消费明细既不在 chat.qwen.ai 也不在 auth.qwen.ai，
+ 	// 而在 sg-entitlement.qwen.com。2026-10-29 实测：用量与账单页的余额走这里。
+ 	EntitlementBaseURL string `json:"entitlement_base_url"`
+-	Version            string `json:"version"`    // version 请求头；0.3.26 为当前前端版本
+-	UserAgent          string `json:"user_agent"` // Chrome UA，需与 sec-ch-ua 版本自洽
++	// Origin 用于请求头 Origin/Referer/x-request-origin/bx-ua 的站点地址。
++	// 默认 = base_url；当 base_url 指向本地浏览器中继（如 http://172.17.0.1:8790）时，
++	// 必须配成 https://chat.qwen.ai —— 上游校验 Origin/Referer，用中继地址会被拒。
++	Origin    string `json:"origin,omitempty"`
++	Version   string `json:"version"`    // version 请求头；0.3.26 为当前前端版本
++	UserAgent string `json:"user_agent"` // Chrome UA，需与 sec-ch-ua 版本自洽
+ 	// BxUA / BxUmidtoken 是阿里的设备指纹头。实测前端自己也会带
+ 	// "defaultFY2_load_failed with timeout"，说明**不是硬门槛**；留空即不发。
+ 	BxUA        string `json:"bx_ua"`
+@@ -95,6 +99,14 @@ type Proxy struct {
+ 	// DirectWhenMissing 没有账号名（公共端点/探测）时是否直连，默认 true。
+ 	// 设 false 时这类请求会被拒绝 —— 用于"绝不允许真实 IP 出现在上游"的场景。
+ 	DirectWhenMissing *bool `json:"direct_when_missing"`
++	// AccountNameSep 非空时：代理模板里的 {account} 取账号名中该分隔符之前的部分。
++	// 用于"账号名必须唯一、但出口标识只有 64 个"的映射：name = "<uuid>--acct-0001"
++	// ⇒ {account} = "<uuid>"。默认空 = 整段账号名（原行为）。
++	AccountNameSep string `json:"account_name_sep,omitempty"`
++	// DirectPrivateHosts 内网/回环目标是否永远直连（默认 false = 原行为：
++	// direct_when_missing=false 时内网目标也拒绝）。
++	// 本地浏览器中继（如 http://172.17.0.1:8790）需要打开它。
++	DirectPrivateHosts bool `json:"direct_private_hosts,omitempty"`
+ }
+ 
+ // Video 文生视频默认参数（写进 extra.meta.biz_data）。
+@@ -469,9 +481,36 @@ type Config struct {
+ 	Pool      Pool      `json:"pool"`
+ 	Panel     Panel     `json:"panel"`
+ 	ToolCalls ToolCalls `json:"tool_calls"`
++	Bootstrap Bootstrap `json:"bootstrap"`
+ 	Accounts  []Account `json:"accounts"`
+ }
+ 
++// Bootstrap 启动时的账号批量登录（cmd/server/main.go 的 bootstrapAccounts）。
++//
++// 为什么要可配置：账号池到 3000+ 后，原来的"8 并发 signin 全部无 token 账号、
++// 全局 60 秒超时、超时也 MarkAuth"会把绝大多数账号打成 auth_dead（keepalive
++// 的 adopt 跳过 auth_dead，只能重启或面板 Reset）。默认值保持原行为；
++// 大池迁移时用 max_signin / signin_per_min 限速，并把超时/网络错误排除在
++// MarkAuth 之外。
++type Bootstrap struct {
++	// TimeoutS 启动批量登录的总超时（秒），默认 60（与原行为一致）。
++	TimeoutS int `json:"timeout_s"`
++	// MaxSignIn 启动时最多登录多少个"无 token"账号（0 = 不限制，默认）。
++	// 超出预算的账号不登录也不 MarkAuth，留给 keepalive 的 adopt 慢慢补。
++	MaxSignIn int `json:"max_signin"`
++	// SignInPerMin 启动批量登录的速率上限（每分钟几个，0 = 不限制，默认）。
++	// 每号固定出口时风险较低；单出口部署别调高（signin 有 IP 级频率墙）。
++	SignInPerMin int `json:"signin_per_min"`
++	// MarkAuthOnTimeout 超时/网络错误是否也标记 auth_dead（默认 false）。
++	// 只有确定性认证失败（KindAuth：密码错/账号被拒）才 MarkAuth；
++	// 超时不代表账号坏了，留给 keepalive 重试。
++	MarkAuthOnTimeout bool `json:"mark_auth_on_timeout"`
++	// AdoptAll 无视"池子够用就停"的门槛，把全部没有 refresh_token 的账号
++	// 按 adopt_per_min 限速补完（默认 false = 原行为：RefreshCapable ≥ warmTarget 就停）。
++	// 大池迁移用：否则低流量下只会补热池那十几个号，其余号一直没票。
++	AdoptAll bool `json:"adopt_all"`
++}
++
+ // ToolCalls 客户端工具调用（OpenAI function calling）模拟。
+ //
+ // 上游网页端没有函数调用通道，网关的实现方式是：把 tools 渲染成一段系统级
+@@ -822,6 +861,9 @@ func (c *Config) normalize() error {
+ 	if c.Pool.MaxInflightPerAccount <= 0 {
+ 		c.Pool.MaxInflightPerAccount = 2
+ 	}
++	if c.Bootstrap.TimeoutS <= 0 {
++		c.Bootstrap.TimeoutS = 60
++	}
+ 	// 账号去重 + 过滤空 token（空 token 会让池里出现"永远失败"的僵尸号）。
+ 	seen := map[string]bool{}
+ 	out := c.Accounts[:0]
+diff --git a/internal/server/keepalive.go b/internal/server/keepalive.go
+index c9dce7e..81a2a18 100644
+--- a/internal/server/keepalive.go
++++ b/internal/server/keepalive.go
+@@ -185,7 +185,7 @@ func (s *Server) rotateHotPool(peak int, last *time.Time) {
+ func (s *Server) adoptOnce(ctx context.Context, peak int) bool {
+ 	ka := s.conf().Pool.Keepalive.Effective()
+ 	target := s.warmTarget(peak)
+-	if s.pool.RefreshCapable() >= target {
++	if !s.conf().Bootstrap.AdoptAll && s.pool.RefreshCapable() >= target {
+ 		// 池子够用：把攒下的配额清零，别等哪天缺号了先补一串。
+ 		s.adoptCarry = 0
+ 		return false
+@@ -194,7 +194,31 @@ func (s *Server) adoptOnce(ctx context.Context, peak int) bool {
+ 	if budget <= 0 {
+ 		return false
+ 	}
+-	names := s.pool.AdoptCandidates(target, budget)
++	// AdoptAll 时扫描全池（target 只是"热池需求"，不是候选上限）：
++	// 否则只在前 target 个里挑，退避中的号会占住位置，整条队列卡到退避结束。
++	scan := target
++	if s.conf().Bootstrap.AdoptAll {
++		scan = s.pool.Len()
++	}
++	// 多取一些候选再过滤退避中的：refreshDue 不通过的号不占本轮名额。
++	limit := budget * 8
++	if limit < 8 {
++		limit = 8
++	}
++	names := s.pool.AdoptCandidates(scan, limit)
++	if len(names) > 0 {
++		now := time.Now()
++		kept := names[:0]
++		for _, n := range names {
++			if s.refreshDue(n, now) {
++				kept = append(kept, n)
++				if len(kept) >= budget {
++					break
++				}
++			}
++		}
++		names = kept
++	}
+ 	if len(names) == 0 {
+ 		return false
+ 	}
+diff --git a/internal/server/mediamodels.go b/internal/server/mediamodels.go
+index 99c107b..36e5072 100644
+--- a/internal/server/mediamodels.go
++++ b/internal/server/mediamodels.go
+@@ -35,6 +35,7 @@ func (s *Server) mediaModels() []ModelInfo {
+ 			OwnedBy:  "qwen",
+ 			Title:    "Qwen-Image 3.0",
+ 			Media:    "image",
++			Kind:     "image",
+ 			Endpoint: "/v1/images/generations",
+ 			Verified: true,
+ 			Params: map[string]any{
+@@ -54,6 +55,7 @@ func (s *Server) mediaModels() []ModelInfo {
+ 			OwnedBy:  "qwen",
+ 			Title:    videoTitle(id),
+ 			Media:    "video",
++			Kind:     "video",
+ 			Endpoint: videoTaskPath,
+ 			Verified: true,
+ 			Params:   params,
+@@ -86,6 +88,7 @@ func (s *Server) mediaModels() []ModelInfo {
+ 					OwnedBy:  "qwen",
+ 					Title:    videoTitle(kernel),
+ 					Media:    "video",
++					Kind:     "video",
+ 					Endpoint: videoTaskPath,
+ 					Verified: true,
+ 					Params:   s.videoModelParams(kernel),
+diff --git a/internal/server/models.go b/internal/server/models.go
+index 89a64dd..3f3e716 100644
+--- a/internal/server/models.go
++++ b/internal/server/models.go
+@@ -23,6 +23,11 @@ type ModelInfo struct {
+ 	OwnedBy string `json:"owned_by"`
+ 	Title   string `json:"title,omitempty"`
+ 	Media   string `json:"media,omitempty"`
++	// Kind 模型类别（"image" / "video"）：给按 kind 识别生成模型的客户端
++	// （magpie 等）用。文本模型不填（omitempty）。
++	// 与 Media 的关系：Media 是网关自己的口径（text/image/video），Kind 是
++	// 外部客户端的口径（magpie 读 "kind": "image" | "video"）。
++	Kind string `json:"kind,omitempty"`
+ 	// Thinking 上游是否支持思考档（false ⇒ fast 之外的两档无意义）。
+ 	Thinking bool `json:"thinking"`
+ 	Vision   bool `json:"vision"`
+@@ -157,7 +162,10 @@ func (c *ModelCache) refresh(ctx context.Context) {
+ 		c.mu.Unlock()
+ 		return
+ 	}
+-	entries, err := c.up.ListModels(ctx, acct.Token)
++	// 代理开启且 direct_when_missing=false 时，模型清单也必须带账号上下文，
++	// 否则 proxyRouter 会拒绝（"缺少账号上下文"）。
++	actx := upstream.WithAccount(ctx, acct.Name)
++	entries, err := c.up.ListModels(actx, acct.Token)
+ 	// 顺带拉 Agent 底座清单：同一个号、同一个 TTL，多一次 GET 换"自动发现"。
+ 	// 失败不影响主清单（agents 保持上一份，不再更新即可）。
+ 	var agents []upstream.ModelEntry
+@@ -168,7 +176,7 @@ func (c *ModelCache) refresh(ctx context.Context) {
+ 		// 所以 cookie 形态干脆不问，免得把"没权限"误读成"上游没有 agent 模型"。
+ 		if agentCredOK(acct.Token) {
+ 			var aerr error
+-			agents, aerr = c.up.ListAgentModels(ctx, acct.Token)
++			agents, aerr = c.up.ListAgentModels(actx, acct.Token)
+ 			if aerr != nil {
+ 				// 🔴 必须打出来：这个清单决定"上游上新能不能自动发现"，静默失败
+ 				// 的表现就是"新模型永远不出现"，而日志里一片干净。
+diff --git a/internal/server/openai_videos.go b/internal/server/openai_videos.go
+new file mode 100644
+index 0000000..ef1cfd6
+--- /dev/null
++++ b/internal/server/openai_videos.go
+@@ -0,0 +1,374 @@
++package server
++
++// OpenAI 兼容的 Videos API（/v1/videos）适配层。
++//
++// 背景（2026-12-21）：magpie 这类客户端会把模型列表里标了 `"kind":"video"`
++// 的自定义供应商模型按 OpenAI Videos API 调用：
++//
++//	POST   /v1/videos              → {id, object:"video", status, ...}
++//	GET    /v1/videos/{id}         → 同一个对象（轮询状态）
++//	GET    /v1/videos/{id}/content → 成片字节
++//	DELETE /v1/videos/{id}         → {id, object:"video", deleted:true}
++//
++// rsfree 原来的 /v1/videos 是 410 下线应答（视频统一走方舟原生
++// /api/v3/contents/generations/tasks）。这里补一个**薄适配层**：把 OpenAI
++// 形状的请求翻成方舟 canonical 请求，内部复用同一套校验
++// （validateVideoRequest）与创建（createVideo）逻辑 —— 不复制业务，
++// 只做协议翻译；方舟端点的行为不变。
++
++import (
++	"encoding/json"
++	"io"
++	"math"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/yuanjie-ai/qwen2api/internal/reqlog"
++	"github.com/yuanjie-ai/qwen2api/internal/upstream"
++)
++
++// handleOpenAIVideoCreate `POST /v1/videos`（OpenAI Videos API 形状）。
++func (s *Server) handleOpenAIVideoCreate(w http.ResponseWriter, r *http.Request) {
++	start := time.Now()
++	entry := reqlog.Entry{
++		ID: "vid-" + upstream.UUID()[:8], Path: "/v1/videos",
++		ClientIP: clientIP(r), UserAgent: truncateUA(r.UserAgent()),
++	}
++
++	raw, err := io.ReadAll(io.LimitReader(r.Body, videoMaxBody))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "invalid_request_error", "读取请求体失败："+err.Error())
++		return
++	}
++	var in struct {
++		Model           string          `json:"model"`
++		Prompt          string          `json:"prompt"`
++		Seconds         json.RawMessage `json:"seconds"`
++		Size            string          `json:"size"`
++		InputReference  json.RawMessage `json:"input_reference"`
++		LastFrame       json.RawMessage `json:"last_frame"`
++		ReferenceImages json.RawMessage `json:"reference_images"`
++	}
++	if err := json.Unmarshal(raw, &in); err != nil {
++		writeError(w, http.StatusBadRequest, "invalid_request_error", "请求体不是合法 JSON："+err.Error())
++		return
++	}
++
++	req := &VideoRequest{Model: strings.TrimSpace(in.Model)}
++	if p := strings.TrimSpace(in.Prompt); p != "" {
++		req.Content = append(req.Content, VideoContent{Type: "text", Text: p})
++	}
++	// 参考图：input_reference → 首帧；last_frame → 尾帧；reference_images → 参考图。
++	addImages := func(raw json.RawMessage, role string) {
++		for _, u := range openAIImageURLs(raw) {
++			req.Content = append(req.Content, VideoContent{
++				Type: "image_url", ImageURL: &VideoAssetRef{URL: u}, Role: role,
++			})
++		}
++	}
++	addImages(in.InputReference, "first_frame")
++	addImages(in.LastFrame, "last_frame")
++	addImages(in.ReferenceImages, "reference_image")
++
++	if res, ratio := parseOpenAIVideoSize(in.Size); res != "" || ratio != "" {
++		req.Resolution = res
++		req.Ratio = ratio
++	}
++	if d := parseOpenAIVideoSeconds(in.Seconds); d != nil {
++		req.Duration = d
++	}
++
++	plan, rej := s.validateVideoRequest(req)
++	if rej != nil {
++		writeError(w, http.StatusBadRequest, "invalid_request_error", rej.Message)
++		return
++	}
++
++	// 复用方舟创建路径（选号 / 积分 / 幂等 / 回调都在 createVideo 里）。
++	// 它写的是方舟形状 {"id":...}，用 recorder 接住再翻成 OpenAI Video 对象。
++	rec := httptest.NewRecorder()
++	s.createVideo(rec, r, plan, &entry, start)
++	if v := rec.Header().Get("X-Qwen2API-Warnings"); v != "" {
++		w.Header().Set("X-Qwen2API-Warnings", v)
++	}
++	if rec.Code != http.StatusOK {
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(rec.Code)
++		_, _ = w.Write(rec.Body.Bytes())
++		return
++	}
++	var created struct {
++		ID string `json:"id"`
++	}
++	_ = json.Unmarshal(rec.Body.Bytes(), &created)
++	if created.ID == "" {
++		writeError(w, http.StatusBadGateway, "upstream_error", "创建成功但没有返回任务 id")
++		return
++	}
++	if vrec, ok := s.videos.Get(created.ID); ok {
++		writeJSON(w, http.StatusOK, openAIVideoObject(vrec))
++		return
++	}
++	writeJSON(w, http.StatusOK, map[string]any{
++		"id": created.ID, "object": "video", "status": "queued",
++		"model": plan.EchoModel, "created_at": time.Now().Unix(),
++	})
++}
++
++// handleOpenAIVideoGet `GET /v1/videos/{id}`。
++func (s *Server) handleOpenAIVideoGet(w http.ResponseWriter, r *http.Request) {
++	id := r.PathValue("id")
++	rec, ok := s.videos.Get(id)
++	if !ok {
++		writeError(w, http.StatusNotFound, "invalid_request_error", "未知的 video id（本地记录保留 8 天）")
++		return
++	}
++	force := r.URL.Query().Get("refresh") == "1"
++	rec = s.refreshVideo(rec, force)
++	writeJSON(w, http.StatusOK, openAIVideoObject(rec))
++}
++
++// handleOpenAIVideoContent `GET /v1/videos/{id}/content` —— 成片字节。
++func (s *Server) handleOpenAIVideoContent(w http.ResponseWriter, r *http.Request) {
++	id := r.PathValue("id")
++	rec, ok := s.videos.Get(id)
++	if !ok {
++		writeError(w, http.StatusNotFound, "invalid_request_error", "未知的 video id")
++		return
++	}
++	rec = s.refreshVideo(rec, false)
++	if rec.Status != VideoStatusSucceeded || rec.VideoURL == "" {
++		writeError(w, http.StatusConflict, "invalid_request_error",
++			"任务还没有产物（status="+rec.Status+"）")
++		return
++	}
++	data, err := fetchMedia(r.Context(), rec.VideoURL)
++	if err != nil {
++		writeError(w, http.StatusBadGateway, "upstream_error", "取回产物失败："+err.Error())
++		return
++	}
++	w.Header().Set("Content-Type", "video/mp4")
++	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
++	w.Header().Set("Content-Disposition", `inline; filename="`+id+`.mp4"`)
++	_, _ = w.Write(data)
++}
++
++// handleOpenAIVideoDelete `DELETE /v1/videos/{id}`。
++//
++// 与方舟端点同一纪律：本上游没有取消端点，非终态明确拒绝，绝不假装取消成功。
++func (s *Server) handleOpenAIVideoDelete(w http.ResponseWriter, r *http.Request) {
++	id := r.PathValue("id")
++	rec, ok := s.videos.Get(id)
++	if !ok {
++		writeError(w, http.StatusNotFound, "invalid_request_error", "未知的 video id")
++		return
++	}
++	if !IsTerminalVideoStatus(rec.Status) {
++		writeError(w, http.StatusBadRequest, "invalid_request_error",
++			"本上游没有取消端点：status="+rec.Status+" 的任务无法取消，只能等它终态")
++		return
++	}
++	s.videos.Delete(id)
++	writeJSON(w, http.StatusOK, map[string]any{"id": id, "object": "video", "deleted": true})
++}
++
++// openAIVideoObject 把内部任务记录翻成 OpenAI Video 对象。
++//
++// 状态映射：queued→queued；running/polishing→in_progress；succeeded→completed；
++// failed/expired/cancelled→failed。progress 只给 0 / 100（上游没有真实进度）。
++func openAIVideoObject(rec *videoRecord) map[string]any {
++	status := "queued"
++	switch rec.Status {
++	case VideoStatusQueued:
++		status = "queued"
++	case VideoStatusRunning, VideoStatusPolishing:
++		status = "in_progress"
++	case VideoStatusSucceeded:
++		status = "completed"
++	default: // failed / expired / cancelled
++		status = "failed"
++	}
++	out := map[string]any{
++		"id":         rec.ID,
++		"object":     "video",
++		"created_at": rec.CreatedAt,
++		"status":     status,
++		"model":      rec.Model,
++	}
++	if rec.Duration > 0 {
++		out["seconds"] = strconv.Itoa(rec.Duration)
++	}
++	if sz := openAIVideoSize(rec.Resolution, rec.Ratio); sz != "" {
++		out["size"] = sz
++	}
++	if status == "completed" {
++		out["progress"] = 100
++	} else {
++		out["progress"] = 0
++	}
++	if status == "failed" {
++		code := rec.ErrCode
++		if code == "" {
++			code = "upstream_failed"
++		}
++		out["error"] = map[string]any{"code": code, "message": rec.ErrMsg}
++	} else {
++		out["error"] = nil
++	}
++	return out
++}
++
++// openAIVideoSize 由 resolution（720P/1080P）+ ratio 算出 OpenAI 的 size 串（WxH）。
++func openAIVideoSize(resolution, ratio string) string {
++	short := 0
++	switch strings.ToUpper(strings.TrimSpace(resolution)) {
++	case "720P":
++		short = 720
++	case "1080P":
++		short = 1080
++	default:
++		return ""
++	}
++	r := strings.TrimSpace(ratio)
++	if r == "" || strings.EqualFold(r, "adaptive") || strings.EqualFold(r, "original") {
++		r = "16:9"
++	}
++	parts := strings.SplitN(r, ":", 2)
++	if len(parts) != 2 {
++		return ""
++	}
++	w, err1 := strconv.Atoi(parts[0])
++	h, err2 := strconv.Atoi(parts[1])
++	if err1 != nil || err2 != nil || w <= 0 || h <= 0 {
++		return ""
++	}
++	if w >= h {
++		return strconv.Itoa(short*w/h) + "x" + strconv.Itoa(short)
++	}
++	return strconv.Itoa(short) + "x" + strconv.Itoa(short*h/w)
++}
++
++// parseOpenAIVideoSize 把 OpenAI 的 size 翻成（resolution, ratio）。
++//
++// 支持三种写法：像素 "1280x720"、分辨率 "720P"/"1080P"、比例 "16:9"。
++// 认不出就返回空（用配置默认），不拒绝 —— size 是可选参数。
++func parseOpenAIVideoSize(size string) (resolution, ratio string) {
++	s := strings.ToLower(strings.TrimSpace(size))
++	if s == "" {
++		return "", ""
++	}
++	if strings.Contains(s, "x") {
++		parts := strings.SplitN(s, "x", 2)
++		w, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
++		h, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
++		if err1 == nil && err2 == nil && w > 0 && h > 0 {
++			short := w
++			if h < short {
++				short = h
++			}
++			if short <= 720 {
++				resolution = "720P"
++			} else {
++				resolution = "1080P"
++			}
++			return resolution, ratioOf(w, h)
++		}
++	}
++	if s == "720p" || s == "1080p" {
++		return strings.ToUpper(s), ""
++	}
++	if strings.Contains(s, ":") {
++		return "", s
++	}
++	return "", ""
++}
++
++// ratioOf 按像素宽高比匹配上游支持的比例（16:9 / 9:16 / 1:1 / 4:3 / 3:4）。
++func ratioOf(w, h int) string {
++	f := float64(w) / float64(h)
++	cands := []struct {
++		name string
++		v    float64
++	}{
++		{"16:9", 16.0 / 9.0}, {"9:16", 9.0 / 16.0}, {"1:1", 1},
++		{"4:3", 4.0 / 3.0}, {"3:4", 3.0 / 4.0},
++	}
++	best, bestDiff := "", 1.0
++	for _, c := range cands {
++		if d := math.Abs(f - c.v); d < bestDiff {
++			best, bestDiff = c.name, d
++		}
++	}
++	if bestDiff > 0.05 {
++		return ""
++	}
++	return best
++}
++
++// parseOpenAIVideoSeconds 把 OpenAI 的 seconds（字符串或数字）折到 5/10/15 档位。
++//
++// 上游只支持 5/10/15 秒；OpenAI 客户端可能传 4/8/12 之类的值 —— 取最接近的
++// 合法档位（<=5→5、<=10→10、其余→15），不拒绝：秒数是可选参数。
++func parseOpenAIVideoSeconds(raw json.RawMessage) *int {
++	s := strings.Trim(strings.TrimSpace(string(raw)), `"`)
++	if s == "" || s == "null" {
++		return nil
++	}
++	n, err := strconv.Atoi(s)
++	if err != nil || n <= 0 {
++		return nil
++	}
++	switch {
++	case n <= 5:
++		n = 5
++	case n <= 10:
++		n = 10
++	default:
++		n = 15
++	}
++	return &n
++}
++
++// openAIImageURLs 从 OpenAI 的图片字段里取出所有 URL（字符串 / 数组 / 对象都认）。
++func openAIImageURLs(raw json.RawMessage) []string {
++	s := strings.TrimSpace(string(raw))
++	if s == "" || s == "null" {
++		return nil
++	}
++	var one string
++	if json.Unmarshal(raw, &one) == nil {
++		if u := strings.TrimSpace(one); u != "" {
++			return []string{u}
++		}
++		return nil
++	}
++	var list []json.RawMessage
++	if json.Unmarshal(raw, &list) == nil {
++		out := make([]string, 0, len(list))
++		for _, item := range list {
++			out = append(out, openAIImageURLs(item)...)
++		}
++		return out
++	}
++	var obj struct {
++		URL      string `json:"url"`
++		ImageURL any    `json:"image_url"`
++	}
++	if json.Unmarshal(raw, &obj) == nil {
++		if obj.URL != "" {
++			return []string{obj.URL}
++		}
++		if u, ok := obj.ImageURL.(string); ok && u != "" {
++			return []string{u}
++		}
++		if m, ok := obj.ImageURL.(map[string]any); ok {
++			if u, _ := m["url"].(string); u != "" {
++				return []string{u}
++			}
++		}
++	}
++	return nil
++}
+diff --git a/internal/server/openai_videos_test.go b/internal/server/openai_videos_test.go
+new file mode 100644
+index 0000000..86c70ad
+--- /dev/null
++++ b/internal/server/openai_videos_test.go
+@@ -0,0 +1,156 @@
++package server
++
++// OpenAI 兼容的 Videos API（/v1/videos）适配层测试 + /v1/models 的 kind 字段。
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++// TestOpenAIVideoCreateGet OpenAI /v1/videos：创建 → 查询状态映射。
++func TestOpenAIVideoCreateGet(t *testing.T) {
++	up := newVideoUpstream(t, 100)
++	h := newVideoServer(t, up, nil)
++
++	body := `{"model":"happyhorse11","prompt":"a cat running","seconds":"5","size":"1280x720"}`
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(body)))
++	if rec.Code != http.StatusOK {
++		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
++	}
++	var obj map[string]any
++	if err := json.Unmarshal(rec.Body.Bytes(), &obj); err != nil {
++		t.Fatalf("解析创建响应失败: %v", err)
++	}
++	id, _ := obj["id"].(string)
++	if id == "" || obj["object"] != "video" || obj["status"] != "queued" {
++		t.Fatalf("创建响应不对: %v", obj)
++	}
++	if obj["model"] != "happyhorse11" || obj["seconds"] != "5" || obj["size"] != "1280x720" {
++		t.Fatalf("字段不对: %v", obj)
++	}
++
++	get := func() map[string]any {
++		r := httptest.NewRecorder()
++		h.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/v1/videos/"+id+"?refresh=1", nil))
++		if r.Code != http.StatusOK {
++			t.Fatalf("get: %d %s", r.Code, r.Body.String())
++		}
++		var out map[string]any
++		_ = json.Unmarshal(r.Body.Bytes(), &out)
++		return out
++	}
++
++	up.setStatus("RUNNING", "")
++	if got := get(); got["status"] != "in_progress" {
++		t.Fatalf("RUNNING 应映射 in_progress，得到 %v", got["status"])
++	}
++
++	up.setStatus("SUCCESS", "https://cdn.example/v.mp4")
++	got := get()
++	if got["status"] != "completed" {
++		t.Fatalf("SUCCESS 应映射 completed，得到 %v", got["status"])
++	}
++	if got["progress"] != float64(100) {
++		t.Fatalf("完成时 progress 应为 100，得到 %v", got["progress"])
++	}
++
++	// 终态后 DELETE 成功
++	rd := httptest.NewRecorder()
++	h.ServeHTTP(rd, httptest.NewRequest(http.MethodDelete, "/v1/videos/"+id, nil))
++	if rd.Code != http.StatusOK {
++		t.Fatalf("delete: %d %s", rd.Code, rd.Body.String())
++	}
++	if !strings.Contains(rd.Body.String(), `"deleted":true`) {
++		t.Fatalf("delete 响应不对: %s", rd.Body.String())
++	}
++}
++
++// TestOpenAIVideoUnknownID 未知 id 返回 404（不再是 410）。
++func TestOpenAIVideoUnknownID(t *testing.T) {
++	up := newVideoUpstream(t, 100)
++	h := newVideoServer(t, up, nil)
++	for _, method := range []string{http.MethodGet, http.MethodDelete} {
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, httptest.NewRequest(method, "/v1/videos/cgt-nope", nil))
++		if rec.Code != http.StatusNotFound {
++			t.Fatalf("%s 未知 id 应 404，得到 %d: %s", method, rec.Code, rec.Body.String())
++		}
++	}
++}
++
++// TestMediaModelsKind /v1/models 的图片/视频条目带 kind（magpie 靠它识别）。
++func TestMediaModelsKind(t *testing.T) {
++	up := newVideoUpstream(t, 100)
++	h := newVideoServer(t, up, nil)
++
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
++	if rec.Code != http.StatusOK {
++		t.Fatalf("/v1/models: %d %s", rec.Code, rec.Body.String())
++	}
++	var out struct {
++		Data []map[string]any `json:"data"`
++	}
++	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
++		t.Fatalf("解析 /v1/models 失败: %v", err)
++	}
++	got := map[string]string{}
++	for _, m := range out.Data {
++		if k, _ := m["kind"].(string); k != "" {
++			id, _ := m["id"].(string)
++			got[id] = k
++		}
++	}
++	want := map[string]string{"happyhorse11": "video", "qwen-image-3.0": "image"}
++	for id, k := range want {
++		if got[id] != k {
++			t.Fatalf("模型 %s 的 kind=%q，期望 %q（全部 kind: %v）", id, got[id], k, got)
++		}
++	}
++	// 文本模型不应带 kind（避免被客户端当成生成模型）
++	for id, k := range got {
++		if id != "happyhorse11" && id != "qwen-image-3.0" {
++			t.Fatalf("非生成模型 %s 不应有 kind=%q", id, k)
++		}
++	}
++}
++
++// TestParseOpenAIVideoSize size 的三种写法。
++func TestParseOpenAIVideoSize(t *testing.T) {
++	cases := []struct {
++		in, res, ratio string
++	}{
++		{"1280x720", "720P", "16:9"},
++		{"1920x1080", "1080P", "16:9"},
++		{"720x1280", "720P", "9:16"},
++		{"1080x1920", "1080P", "9:16"},
++		{"720P", "720P", ""},
++		{"16:9", "", "16:9"},
++		{"", "", ""},
++		{"garbage", "", ""},
++	}
++	for _, c := range cases {
++		res, ratio := parseOpenAIVideoSize(c.in)
++		if res != c.res || ratio != c.ratio {
++			t.Fatalf("parseOpenAIVideoSize(%q) = (%q,%q)，期望 (%q,%q)", c.in, res, ratio, c.res, c.ratio)
++		}
++	}
++}
++
++// TestParseOpenAIVideoSeconds seconds 折到 5/10/15。
++func TestParseOpenAIVideoSeconds(t *testing.T) {
++	cases := map[string]int{"5": 5, "4": 5, "10": 10, "8": 10, "15": 15, "12": 15}
++	for in, want := range cases {
++		got := parseOpenAIVideoSeconds(json.RawMessage(`"` + in + `"`))
++		if got == nil || *got != want {
++			t.Fatalf("seconds=%s 应折到 %d，得到 %v", in, want, got)
++		}
++	}
++	if got := parseOpenAIVideoSeconds(json.RawMessage(`null`)); got != nil {
++		t.Fatalf("null 应返回 nil，得到 %v", *got)
++	}
++}
+diff --git a/internal/server/server.go b/internal/server/server.go
+index 40287e1..112b1c1 100644
+--- a/internal/server/server.go
++++ b/internal/server/server.go
+@@ -323,7 +323,13 @@ func (s *Server) Handler() http.Handler {
+ 	mux.HandleFunc("GET "+videoTaskPath+"/{id}", s.wrap(videoTaskPath+"/{id}", s.handleVideoGet))
+ 	mux.HandleFunc("DELETE "+videoTaskPath+"/{id}", s.wrap(videoTaskPath+"/{id}", s.handleVideoDelete))
+ 	mux.HandleFunc("GET "+videoTaskPath+"/{id}/content", s.wrap(videoTaskPath+"/{id}/content", s.handleVideoContent))
+-	// 旧出口全部 410：两套形状并存必然出现「两边字段对不上」。
++	// OpenAI 兼容的 Videos API（magpie 等按 kind=video 识别后走这里）：
++	// 薄适配层，内部仍走方舟任务（见 openai_videos.go）。
++	mux.HandleFunc("POST /v1/videos", s.wrap("/v1/videos", s.handleOpenAIVideoCreate))
++	mux.HandleFunc("GET /v1/videos/{id}", s.wrap("/v1/videos/{id}", s.handleOpenAIVideoGet))
++	mux.HandleFunc("GET /v1/videos/{id}/content", s.wrap("/v1/videos/{id}/content", s.handleOpenAIVideoContent))
++	mux.HandleFunc("DELETE /v1/videos/{id}", s.wrap("/v1/videos/{id}", s.handleOpenAIVideoDelete))
++	// 其余旧出口仍 410（/v1/videos/generations 等）：两套形状并存必然出现「两边字段对不上」。
+ 	mux.HandleFunc("/v1/videos", s.wrap("/v1/videos", s.handleVideoLegacy))
+ 	mux.HandleFunc("/v1/videos/", s.wrap("/v1/videos/", s.handleVideoLegacy))
+ 	mux.HandleFunc("POST /v1/files", s.wrap("/v1/files", s.handleFiles))
+diff --git a/internal/server/videos_test.go b/internal/server/videos_test.go
+index 6122a21..720bf78 100644
+--- a/internal/server/videos_test.go
++++ b/internal/server/videos_test.go
+@@ -347,13 +347,12 @@ func TestVideoLegacyPathRetired(t *testing.T) {
+ 	up := newVideoUpstream(t, 100)
+ 	h := newVideoServer(t, up, nil)
+ 
+-	// 三代旧路径都要 410：更早的 generations、上一版的 canonical、以及它的查询/删除。
++	// 仍 410 的旧路径：更早的 generations、无 id 的 /v1/videos。
++	// （POST /v1/videos 与 GET/DELETE /v1/videos/{id} 现在是 OpenAI 兼容适配层，
++	//  见 openai_videos.go 与 openai_videos_test.go。）
+ 	for _, probe := range []struct{ method, path string }{
+ 		{http.MethodPost, "/v1/videos/generations"},
+-		{http.MethodPost, "/v1/videos"},
+-		{http.MethodGet, "/v1/videos/cgt-1"},
+-		{http.MethodDelete, "/v1/videos/cgt-1"},
+-		{http.MethodGet, "/v1/videos/cgt-1/content"},
++		{http.MethodGet, "/v1/videos"},
+ 	} {
+ 		rec := httptest.NewRecorder()
+ 		h.ServeHTTP(rec, httptest.NewRequest(probe.method, probe.path, strings.NewReader(`{"prompt":"猫"}`)))
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index 4136553..696d924 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -95,7 +95,7 @@ func (c *Client) NewChatTyped(ctx context.Context, cred, model, chatType string)
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	req.Header = c.buildHeaders(cred, c.base+"/")
++	req.Header = c.buildHeaders(cred, c.origin()+"/")
+ 	resp, err := c.http.Do(req)
+ 	if err != nil {
+ 		return "", transportErr("chats/new", err)
+@@ -191,7 +191,7 @@ func (c *Client) WarmConn(ctx context.Context) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	req.Header = c.buildHeaders("", c.base+"/")
++	req.Header = c.buildHeaders("", c.origin()+"/")
+ 	resp, err := c.http.Do(req)
+ 	if err != nil {
+ 		return transportErr("warm-conn", err)
+@@ -330,7 +330,7 @@ func (c *Client) TaskStatus(ctx context.Context, cred, taskID string) (map[strin
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	req.Header = c.buildHeaders(cred, c.base+"/")
++	req.Header = c.buildHeaders(cred, c.origin()+"/")
+ 	resp, err := c.http.Do(req)
+ 	if err != nil {
+ 		return nil, transportErr("task/status", err)
+@@ -499,7 +499,7 @@ func (c *Client) ListModels(ctx context.Context, cred string) ([]ModelEntry, err
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	req.Header = c.buildHeaders(cred, c.base+"/")
++	req.Header = c.buildHeaders(cred, c.origin()+"/")
+ 	resp, err := c.http.Do(req)
+ 	if err != nil {
+ 		return nil, transportErr("models", err)
+@@ -550,7 +550,7 @@ func (c *Client) ListAgentModels(ctx context.Context, cred string) ([]ModelEntry
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	req.Header = c.buildHeaders(cred, c.base+"/")
++	req.Header = c.buildHeaders(cred, c.origin()+"/")
+ 	resp, err := c.http.Do(req)
+ 	if err != nil {
+ 		return nil, transportErr("models/agent_mode", err)
+@@ -615,7 +615,7 @@ func (c *Client) WhoAmI(ctx context.Context, cred string) (*AccountInfo, error)
+ 		return nil, err
+ 	}
+ 	// auth 域是跨站端点，头与业务域不同（见 buildHeadersFor）。
+-	req.Header = c.buildHeadersFor(cred, c.base+"/", base != c.base)
++	req.Header = c.buildHeadersFor(cred, c.origin()+"/", base != c.base)
+ 	resp, err := c.http.Do(req)
+ 	if err != nil {
+ 		return nil, transportErr("auths", err)
+diff --git a/internal/upstream/credits.go b/internal/upstream/credits.go
+index 451bde2..1841c9e 100644
+--- a/internal/upstream/credits.go
++++ b/internal/upstream/credits.go
+@@ -117,7 +117,7 @@ func (c *Client) creditHistory(ctx context.Context, cred string, pageSize int) (
+ 		return nil, err
+ 	}
+ 	// 跨站端点：Sec-Fetch-Site / x-request-origin 与业务域不同（同 auth 域的处理）。
+-	req.Header = c.buildHeadersFor(cred, c.cfg.BaseURL+"/settings/usage-billing", true)
++	req.Header = c.buildHeadersFor(cred, c.origin()+"/settings/usage-billing", true)
+ 	req.Header.Del("Content-Type") // GET 不带体，页面也不发
+ 
+ 	resp, err := c.http.Do(req)
+diff --git a/internal/upstream/headers.go b/internal/upstream/headers.go
+index 65380f0..d5084b5 100644
+--- a/internal/upstream/headers.go
++++ b/internal/upstream/headers.go
+@@ -4,6 +4,7 @@ import (
+ 	"fmt"
+ 	"net/http"
+ 	"strconv"
++	"strings"
+ 	"time"
+ )
+ 
+@@ -22,6 +23,15 @@ func (c *Client) buildHeaders(cred, referer string) http.Header {
+ 	return c.buildHeadersFor(cred, referer, false)
+ }
+ 
++// origin 用于请求头 Origin/Referer 的站点地址：默认 = base_url；
++// 配了 upstream.origin 时用它（base_url 指向本地浏览器中继时，Origin 仍须是 chat.qwen.ai）。
++func (c *Client) origin() string {
++	if o := strings.TrimRight(strings.TrimSpace(c.cfg.Origin), "/"); o != "" {
++		return o
++	}
++	return c.base
++}
++
+ // buildHeadersFor 构造请求头。crossSite=true 时用于 auth 域：
+ //
+ // 🔴 实测（2026-10-28）：`auth.qwen.ai/api/v2/auths/refresh` 额外要求
+@@ -35,9 +45,9 @@ func (c *Client) buildHeadersFor(cred, referer string, crossSite bool) http.Head
+ 	h.Set("Content-Type", "application/json")
+ 	h.Set("Accept-Language", "zh-CN,zh;q=0.9")
+ 	h.Set("User-Agent", c.cfg.UserAgent)
+-	h.Set("Origin", c.cfg.BaseURL)
++	h.Set("Origin", c.origin())
+ 	if referer == "" {
+-		referer = c.cfg.BaseURL + "/"
++		referer = c.origin() + "/"
+ 	}
+ 	h.Set("Referer", referer)
+ 	h.Set("source", "web")
+@@ -54,7 +64,7 @@ func (c *Client) buildHeadersFor(cred, referer string, crossSite bool) http.Head
+ 	h.Set("Sec-Fetch-Mode", "cors")
+ 	if crossSite {
+ 		h.Set("Sec-Fetch-Site", "same-site")
+-		h.Set("x-request-origin", c.cfg.BaseURL)
++		h.Set("x-request-origin", c.origin())
+ 	} else {
+ 		h.Set("Sec-Fetch-Site", "same-origin")
+ 	}
+@@ -97,15 +107,15 @@ func (c *Client) bxUA() string {
+ 		return c.cfg.BxUA
+ 	}
+ 	return fmt.Sprintf("defaultFY2_load_failed with timeout@@%s@@%d",
+-		c.cfg.BaseURL, time.Now().UnixMilli())
++		c.origin(), time.Now().UnixMilli())
+ }
+ 
+ // StreamReferer 流式/提交请求的 referer 指向具体会话页（实测如此）。
+ func (c *Client) chatReferer(chatID string) string {
+ 	if chatID == "" {
+-		return c.cfg.BaseURL + "/"
++		return c.origin() + "/"
+ 	}
+-	return c.cfg.BaseURL + "/c/" + chatID
++	return c.origin() + "/c/" + chatID
+ }
+ 
+ // actualStatus 读取上游 x-actual-status-code 响应头 —— 该站查询与流式端点
+diff --git a/internal/upstream/proxy.go b/internal/upstream/proxy.go
+index bc96f28..fd1ba68 100644
+--- a/internal/upstream/proxy.go
++++ b/internal/upstream/proxy.go
+@@ -58,10 +58,15 @@ func newProxyRouter(base *http.Transport, cfg config.Proxy) http.RoundTripper {
+ }
+ 
+ func (r *proxyRouter) RoundTrip(req *http.Request) (*http.Response, error) {
+-	// 内网/回环目标直连：典型是本地兜底通道（browser bridge 监听在 docker
+-	// 网桥网关 IP 上）。socks5 出口是给上游用的，它到不了私有网段，
+-	// 硬走代理只会得到 "CONNECT 被拒（网络不可达）"。
++	// 内网/回环目标直连：典型是本地兜底通道（browser bridge / 浏览器中继
++	// 监听在 docker 网桥网关 IP 上）。socks5 出口是给上游用的，它到不了
++	// 私有网段，硬走代理只会得到 "CONNECT 被拒（网络不可达）"。
++	// direct_private_hosts=true 时内网目标永远直连（本地中继场景）；
++	// 默认 false 保持原行为（direct_when_missing=false 时内网目标也拒绝）。
+ 	if isDirectHost(req.URL.Hostname()) {
++		if r.cfg.DirectPrivateHosts {
++			return r.base.RoundTrip(req)
++		}
+ 		if r.cfg.Enabled && r.cfg.DirectWhenMissing != nil && !*r.cfg.DirectWhenMissing {
+ 			// 运维显式禁止直连（"绝不允许真实 IP 出现"）时，内网目标也不放行，
+ 			// 否则这条旁路会让该承诺失效。
+@@ -121,7 +126,9 @@ func (r *proxyRouter) transportFor(account string) (*http.Transport, error) {
+ 
+ // buildFor 给单个账号建 transport。
+ func (r *proxyRouter) buildFor(account string) (*http.Transport, error) {
+-	raw := expandProxyURL(r.cfg.URLTemplate, account, r.cfg.Password)
++	// account_name_sep：账号名必须唯一，而出口标识可能只有几十个。
++	// 约定 name = "<出口标识><sep><唯一后缀>"，{account} 只取分隔符之前那段。
++	raw := expandProxyURL(r.cfg.URLTemplate, proxyAccountName(account, r.cfg.AccountNameSep), r.cfg.Password)
+ 	u, err := url.Parse(raw)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("代理 URL 解析失败（检查 url_template）: %w", err)
+@@ -152,6 +159,21 @@ func (r *proxyRouter) buildFor(account string) (*http.Transport, error) {
+ 	return tr, nil
+ }
+ 
++// proxyAccountName 按 account_name_sep 截取 {account} 的取值。
++//
++// 账号名必须唯一（池按名查找/状态落盘），而固定出口的标识（resin lease uuid）
++// 只有几十个 —— 用 "<出口标识><sep><唯一后缀>" 当账号名，代理用户名取前半段。
++// sep 为空或账号名里没有分隔符时原样返回（保持原行为）。
++func proxyAccountName(account, sep string) string {
++	if sep == "" {
++		return account
++	}
++	if i := strings.Index(account, sep); i > 0 {
++		return account[:i]
++	}
++	return account
++}
++
+ // expandProxyURL 替换 {account} / {password}。
+ //
+ // 只替换这两个占位符：模板里可能出现 `{` 的其它用法（比如 JSON 里的花括号），
+diff --git a/internal/upstream/proxy_sep_test.go b/internal/upstream/proxy_sep_test.go
+new file mode 100644
+index 0000000..e55db63
+--- /dev/null
++++ b/internal/upstream/proxy_sep_test.go
+@@ -0,0 +1,18 @@
++package upstream
++
++import "testing"
++
++func TestProxyAccountName(t *testing.T) {
++	cases := []struct{ name, sep, want string }{
++		{"11111111-2222-3333-4444-555555555555--acct-0001", "--", "11111111-2222-3333-4444-555555555555"},
++		{"acct-0001", "--", "acct-0001"},
++		{"uuid--acct", "", "uuid--acct"},
++		{"--acct-0001", "--", "--acct-0001"},
++		{"a--b--c", "--", "a"},
++	}
++	for _, c := range cases {
++		if got := proxyAccountName(c.name, c.sep); got != c.want {
++			t.Fatalf("proxyAccountName(%q,%q)=%q want %q", c.name, c.sep, got, c.want)
++		}
++	}
++}
+diff --git a/internal/upstream/signin.go b/internal/upstream/signin.go
+index 92591d5..051e68c 100644
+--- a/internal/upstream/signin.go
++++ b/internal/upstream/signin.go
+@@ -67,7 +67,17 @@ func (c *Client) SignInSession(ctx context.Context, email, password string) (acc
+ 	}
+ 	// 认证类错误（密码错、账号被限）是确定的：别再拿同一份密码去打一次 chat 域，
+ 	// 那只会把 signin 频率翻倍。
+-	if err != nil && KindOf(err) == KindAuth {
++	// WAF/风控挑战（KindRisk）同理：回落到 chat 域只会拿到一份"没有 token cookie"
++	// 的形态错误，再被误判成 KindAuth 永久停用（2026-12-21 实测：auth 域 200 +
++	// aliyun_waf 挑战页 → 回落 chat 域 → 好号被 MarkAuth 误杀）。
++	if err != nil && (KindOf(err) == KindAuth || KindOf(err) == KindRisk) {
++		return "", "", err
++	}
++	// 配了独立 auth 域时**不再回落** chat 域（2026-12-21 实测：出口 TLS 握手
++	// 失败 → 回落 relay（chat 域 = 浏览器中继）→ 200 但 Set-Cookie 在浏览器里
++	// → 报"登录成功但响应里没有 token cookie"的假错误，真实网络错误被掩盖）。
++	// 新流程下 chat 域 signin 换不出 access，回落只会多等一次超时。
++	if strings.TrimRight(c.cfg.AuthBaseURL, "/") != "" {
+ 		return "", "", err
+ 	}
+ 	// 回落：旧流程（chat 域 signin + 用 token cookie 换票）。
+@@ -86,7 +96,7 @@ func (c *Client) signInAt(ctx context.Context, host string, body []byte) (access
+ 	}
+ 	// 跨域（auth）时要带 x-request-origin 且 sec-fetch-site=same-site，
+ 	// 否则上游回 `Bad_Request: Missing origin`。
+-	req.Header = c.buildHeadersFor("", c.base+"/", strings.TrimRight(host, "/") != c.base)
++	req.Header = c.buildHeadersFor("", c.origin()+"/", strings.TrimRight(host, "/") != c.base)
+ 
+ 	resp, err := c.http.Do(req)
+ 	if err != nil {
+@@ -116,8 +126,10 @@ func (c *Client) signInAt(ctx context.Context, host string, body []byte) (access
+ 		if _, err := decodeEnvelope(resp, raw, "signin"); err != nil {
+ 			return "", "", err
+ 		}
+-		return "", "", NewErr(KindAuth, "signin", resp.StatusCode, "",
+-			"登录成功但响应里没有 token cookie（上游形态可能又变了）", true)
++		// 形态问题不是"凭据失效"：归 KindUnknown 才不会被 bootstrap/adopt
++		// 当成确定性认证失败永久停用（可退避重试）。
++		return "", "", NewErr(KindUnknown, "signin", resp.StatusCode, "",
++			"登录成功但响应里没有 token cookie（上游形态可能又变了；响应摘要: "+truncate(string(raw), 160)+"）", true)
+ 	}
+ 
+ 	// 🔴 第二段不能省：signin 签发的 cookie token **只能读、不能写** ——
+@@ -212,7 +224,7 @@ func (c *Client) doRefresh(ctx context.Context, cookieHeader string) (access, ne
+ 	if err != nil {
+ 		return "", "", err
+ 	}
+-	req.Header = c.buildHeadersFor("", c.base+"/", true)
++	req.Header = c.buildHeadersFor("", c.origin()+"/", true)
+ 	req.Header.Set("Cookie", cookieHeader)
+ 
+ 	resp, err := c.http.Do(req)
+diff --git a/internal/upstream/upload.go b/internal/upstream/upload.go
+index 7eb0fe9..2a267f8 100644
+--- a/internal/upstream/upload.go
++++ b/internal/upstream/upload.go
+@@ -89,7 +89,7 @@ func (c *Client) GetSTSToken(ctx context.Context, cred, filename, mime string, s
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	req.Header = c.buildHeaders(cred, c.base+"/")
++	req.Header = c.buildHeaders(cred, c.origin()+"/")
+ 	resp, err := c.http.Do(req)
+ 	if err != nil {
+ 		return nil, transportErr("getstsToken", err)

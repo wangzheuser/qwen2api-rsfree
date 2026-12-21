@@ -1,0 +1,28 @@
+# qwen2api-v2（rsfree/qwen2api fork）部署草案
+# 目录：/opt/docker_projects/qwen2api-v2/
+# 镜像由 build-fork.sh 用 patches/fork-v0.0.119.patch 自建（官方镜像不含 fork 改动）
+services:
+  qwen2api-v2:
+    image: qwen2api-rsfree:fork-v0.0.119-6
+    container_name: qwen2api-v2
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env.compose
+    environment:
+      QWEN2API_CONFIG: /app/data/config.json
+    ports:
+      - "172.17.0.1:17865:8400"
+    volumes:
+      - /opt/docker_projects/qwen2api-v2/data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:8400/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
